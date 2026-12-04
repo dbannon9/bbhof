@@ -17,7 +17,6 @@ st.set_page_config(page_title="Baseball Hall of Fame Tracker",layout="centered")
 
 players = fetch_table_data(table_name='players')
 voters = fetch_table_data(table_name='voters')
-ballots = fetch_table_data(table_name='ballots')
 bbwaa_ballots = fetch_table_data(table_name='bbwaa_ballots')
 
 #%% Headers Display
@@ -66,12 +65,21 @@ if page == "Manage Ballots":
 
     # --- Check for an existing ballot for this voter/year ---
     with neon.session as session:
+        # One row per voter per year in ballots; one row per player in votes
+        existing_ballot = session.execute(
+            text("""
+                SELECT ballot_id, is_anonymous, link_to_ballot
+                FROM ballots
+                WHERE voter_id = :voter_id AND year = :year
+            """),
+            {"voter_id": selected_voter_id, "year": int(selected_year)},
+        ).mappings().first()
         existing_rows = session.execute(
             text("""
-                SELECT player_id, is_player_selected, is_anonymous,
+                SELECT player_id, is_player_selected,
                     is_pre_announcement, is_verified,
                     include_change_color, include_in_change_total
-                FROM ballots
+                FROM votes
                 WHERE voter_id = :voter_id AND year = :year
             """),
             {"voter_id": selected_voter_id, "year": int(selected_year)},
@@ -87,7 +95,8 @@ if page == "Manage Ballots":
         )
         first = existing_rows[0]
         defaults = {
-            "is_anonymous": bool(first["is_anonymous"]),
+            "is_anonymous": bool(existing_ballot["is_anonymous"]) if existing_ballot else False,
+            "link_to_ballot": (existing_ballot["link_to_ballot"] or "") if existing_ballot else "",
             "is_pre_announcement": bool(first["is_pre_announcement"]),
             "is_verified": bool(first["is_verified"]),
             "include_change_color": bool(first["include_change_color"]),
@@ -96,6 +105,7 @@ if page == "Manage Ballots":
     else:
         defaults = {
             "is_anonymous": bool(voter_anon_default.get(selected_voter_id, False)),
+            "link_to_ballot": "",
             "is_pre_announcement": False,
             "is_verified": False,
             "include_change_color": True,
@@ -122,6 +132,9 @@ if page == "Manage Ballots":
         is_anonymous = st.checkbox(
             "Anonymous?", value=defaults["is_anonymous"], key=f"anon_{key_prefix}"
         )
+        link_to_ballot = st.text_input(
+            "Link to Ballot", value=defaults["link_to_ballot"], key=f"link_{key_prefix}"
+        )
         is_pre_announcement = st.checkbox(
             "Pre-Announcement?", value=defaults["is_pre_announcement"], key=f"pre_{key_prefix}"
         )
@@ -143,7 +156,6 @@ if page == "Manage Ballots":
         shared = {
             "year": int(selected_year),
             "voter_id": selected_voter_id,
-            "is_anonymous": bool(is_anonymous),
             "is_pre_announcement": bool(is_pre_announcement),
             "is_verified": bool(is_verified),
             "include_change_color": bool(include_change_color),
@@ -162,12 +174,32 @@ if page == "Manage Ballots":
             (to_update if r.player_id in existing_by_player else to_insert).append(row)
 
         with neon.session as session:
+            # Create or update the ballot (one per voter per year), then link votes to it
+            ballot_id = session.execute(
+                text("""
+                    INSERT INTO ballots (year, voter_id, is_anonymous, link_to_ballot)
+                    VALUES (:year, :voter_id, :is_anonymous, :link_to_ballot)
+                    ON CONFLICT (year, voter_id) DO UPDATE
+                    SET is_anonymous = EXCLUDED.is_anonymous,
+                        link_to_ballot = EXCLUDED.link_to_ballot
+                    RETURNING ballot_id
+                """),
+                {
+                    "year": int(selected_year),
+                    "voter_id": selected_voter_id,
+                    "is_anonymous": bool(is_anonymous),
+                    "link_to_ballot": link_to_ballot.strip() or None,
+                },
+            ).scalar_one()
+            for row in to_update + to_insert:
+                row["ballot_id"] = ballot_id
+
             if to_update:
                 session.execute(
                     text("""
-                        UPDATE ballots
-                        SET is_player_selected = :is_player_selected,
-                            is_anonymous = :is_anonymous,
+                        UPDATE votes
+                        SET ballot_id = :ballot_id,
+                            is_player_selected = :is_player_selected,
                             is_pre_announcement = :is_pre_announcement,
                             is_verified = :is_verified,
                             include_change_color = :include_change_color,
@@ -181,13 +213,13 @@ if page == "Manage Ballots":
             if to_insert:
                 session.execute(
                     text("""
-                        INSERT INTO ballots (
-                            bbwaa_ballot_id, year, voter_id, player_id,
-                            is_player_selected, is_anonymous, is_pre_announcement,
+                        INSERT INTO votes (
+                            ballot_id, bbwaa_ballot_id, year, voter_id, player_id,
+                            is_player_selected, is_pre_announcement,
                             is_verified, include_change_color, include_in_change_total
                         ) VALUES (
-                            :bbwaa_ballot_id, :year, :voter_id, :player_id,
-                            :is_player_selected, :is_anonymous, :is_pre_announcement,
+                            :ballot_id, :bbwaa_ballot_id, :year, :voter_id, :player_id,
+                            :is_player_selected, :is_pre_announcement,
                             :is_verified, :include_change_color, :include_in_change_total
                         )
                     """),
