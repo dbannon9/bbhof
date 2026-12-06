@@ -25,9 +25,111 @@ st.title("Admin Panel")
 #%% Page Selector
 page = st.selectbox(
     "What would you like to do?",
-    options=["Manage Ballots", "Manage Voter", "Manage Player", "Manage BBWAA Ballot"],
+    options=["Manage Ballots", "Manage Voters", "Manage Players", "Manage BBWAA Ballots"],
     key="admin_page",
 )
+
+#%% Shared helpers for the add/edit sections below
+NEW = "__new__"  # selectbox sentinel for "Add New ..."
+
+
+def _clean_text(value):
+    """Trim text input; store blanks as NULL."""
+    value = (value or "").strip()
+    return value or None
+
+
+def _clean_int(value):
+    return int(value) if value is not None else None
+
+
+def _rev(section):
+    """Bumped after each save so form widgets reload fresh values from the DB."""
+    return st.session_state.get(f"{section}_rev", 0)
+
+
+def _saved(section, message, select_key=None, select_value=None):
+    """Store a flash message, point the selector at the saved record, and rerun."""
+    st.session_state[f"{section}_flash"] = message
+    st.session_state[f"{section}_rev"] = _rev(section) + 1
+    if select_key is not None:
+        # A widget's value can't be changed after it is drawn, so hand it over for the next run
+        st.session_state[f"{select_key}_next"] = select_value
+    st.rerun()
+
+
+def _apply_pending_selection(select_key):
+    """Call just before drawing a selector, to jump to the record saved on the last run."""
+    if f"{select_key}_next" in st.session_state:
+        st.session_state[select_key] = st.session_state.pop(f"{select_key}_next")
+
+
+def _show_flash(section):
+    if f"{section}_flash" in st.session_state:
+        st.success(st.session_state.pop(f"{section}_flash"))
+
+
+def _full_name(first, middle, last, suffix):
+    """Same rule as the generated voter_name / player_name columns."""
+    return " ".join(" ".join(p or "" for p in (first, middle, last, suffix)).split())
+
+
+# BBWAA eligibility rules used to pre-fill a new year's ballot
+ELECTION_PCT = 75.0      # elected, so off the ballot
+MIN_PCT_TO_STAY = 5.0    # under 5% drops off the next year
+MAX_YEARS = 10           # since 2015
+MAX_YEARS_OLD_RULE = 15  # before 2015, and for players grandfathered in 2015
+
+
+def _max_years(target_year, first_year):
+    """Players in years 11-15 in 2015 (first ballot 2005 or earlier) kept the old 15-year limit."""
+    if target_year < 2015:
+        return MAX_YEARS_OLD_RULE
+    if first_year is not None and first_year <= 2005:
+        return MAX_YEARS_OLD_RULE
+    return MAX_YEARS
+
+
+def _holdovers(prior_year, target_year):
+    """Players from prior_year's ballot who stay on target_year's ballot, plus (name, reason) for those who don't.
+
+    Vote share matches the public tracker table: selected / ballots that list the player.
+    """
+    with neon.session as session:
+        rows = session.execute(
+            text("""
+                SELECT b.player_id, p.player_name, p.first_year_on_ballot,
+                       (SELECT count(DISTINCT z.year) FROM bbwaa_ballots z
+                        WHERE z.player_id = b.player_id AND z.year < :target) AS prior_appearances,
+                       count(v.vote_id) FILTER (WHERE v.is_player_selected) AS selected,
+                       count(v.vote_id) AS on_ballot
+                FROM bbwaa_ballots b
+                JOIN players p USING (player_id)
+                LEFT JOIN votes v ON v.player_id = b.player_id AND v.year = b.year
+                WHERE b.year = :prior
+                GROUP BY b.player_id, p.player_name, p.first_year_on_ballot
+                ORDER BY p.player_name
+            """),
+            {"prior": prior_year, "target": target_year},
+        ).mappings().all()
+
+    keep, dropped = set(), []
+    for r in rows:
+        first_year = int(r["first_year_on_ballot"]) if r["first_year_on_ballot"] is not None else None
+        years_on = (target_year - first_year + 1) if first_year else (int(r["prior_appearances"]) + 1)
+        limit = _max_years(target_year, first_year)
+        pct = 100.0 * r["selected"] / r["on_ballot"] if r["on_ballot"] else None
+
+        if pct is not None and pct >= ELECTION_PCT:
+            dropped.append((r["player_name"], f"elected ({pct:.1f}% of public ballots in {prior_year})"))
+        elif pct is not None and pct < MIN_PCT_TO_STAY:
+            dropped.append((r["player_name"], f"under {MIN_PCT_TO_STAY:g}% ({pct:.1f}% of public ballots in {prior_year})"))
+        elif years_on > limit:
+            dropped.append((r["player_name"], f"would be year {years_on}, past the {limit}-year limit"))
+        else:
+            keep.add(int(r["player_id"]))
+    return keep, dropped
+
 
 #%% Manage Ballots (full width: add + edit in one)
 if page == "Manage Ballots":
@@ -233,62 +335,413 @@ if page == "Manage Ballots":
         )
         st.rerun()
 
-#%% Manage Voter (add left, edit right)
-elif page == "Manage Voter":
-    left_col, right_col = st.columns(2, gap="medium")
+#%% Manage Voters (add new or edit existing)
+elif page == "Manage Voters":
+    st.subheader("Manage Voters", divider="red")
+    _show_flash("voter")
 
-    with left_col:
-        st.subheader("Add Voter", divider="red")
-        with st.form("add_voter", clear_on_submit=True, enter_to_submit=False, border=True):
-            # TODO: fields go here, e.g. voter_name, voter_status, is_anonymous
-            add_voter_submit = st.form_submit_button(label="Submit")
+    voters_sorted = voters.sort_values(["voter_last", "voter_first"], na_position="last")
+    voter_labels = {
+        int(r.voter_id): f"{r.voter_name} ({r.voter_status})" for r in voters_sorted.itertuples(index=False)
+    }
+    _apply_pending_selection("voter_pick")
+    picked_voter = st.selectbox(
+        "Voter",
+        options=[NEW] + list(voter_labels.keys()),
+        format_func=lambda vid: "Add New Voter" if vid == NEW else voter_labels[vid],
+        key="voter_pick",
+    )
+    is_new_voter = picked_voter == NEW
 
-        if add_voter_submit:
-            # TODO: build dict + insert into "voters"
-            pass
+    if is_new_voter:
+        current = {
+            "voter_first": "", "voter_middle": "", "voter_last": "", "voter_suffix": "",
+            "first_eligible": None, "last_voted": None,
+            "voter_status": "Active", "is_anonymous": False,
+        }
+    else:
+        current = voters.loc[voters["voter_id"] == picked_voter].iloc[0].to_dict()
+        st.warning(
+            f"You are editing {current['voter_name']}. Submitting will update this existing voter."
+        )
 
-    with right_col:
-        st.subheader("Edit Voter", divider="red")
-        # TODO: record selector (e.g. selectbox by voter_name)
-        # TODO: conditional form/fields once a record is selected
-        # TODO: update logic
+    status_options = sorted(set(voters["voter_status"].dropna()) | {"Active", "Inactive"})
+    kp = f"voter_{picked_voter}_{_rev('voter')}"
 
-#%% Manage Player (add left, edit right)
-elif page == "Manage Player":
-    left_col, right_col = st.columns(2, gap="medium")
+    with st.form("voter_form", enter_to_submit=False, border=True):
+        c1, c2 = st.columns(2)
+        with c1:
+            v_first = st.text_input("First name", value=current["voter_first"] or "", key=f"first_{kp}")
+            v_last = st.text_input("Last name *", value=current["voter_last"] or "", key=f"last_{kp}")
+        with c2:
+            v_middle = st.text_input("Middle", value=current["voter_middle"] or "", key=f"middle_{kp}")
+            v_suffix = st.text_input("Suffix", value=current["voter_suffix"] or "", key=f"suffix_{kp}")
 
-    with left_col:
-        st.subheader("Add Player", divider="red")
-        with st.form("add_player", clear_on_submit=True, enter_to_submit=False, border=True):
-            # TODO: fields go here, e.g. player_name
-            add_player_submit = st.form_submit_button(label="Submit")
+        c3, c4 = st.columns(2)
+        with c3:
+            v_first_eligible = st.number_input(
+                "First eligible (year)", value=int(current["first_eligible"]) if pd.notna(current["first_eligible"]) else None,
+                min_value=1900, max_value=2100, step=1, format="%d", key=f"elig_{kp}",
+            )
+        with c4:
+            v_last_voted = st.number_input(
+                "Last voted (year)", value=int(current["last_voted"]) if pd.notna(current["last_voted"]) else None,
+                min_value=1900, max_value=2100, step=1, format="%d", key=f"lastv_{kp}",
+            )
 
-        if add_player_submit:
-            # TODO: build dict + insert into "players"
-            pass
+        v_status = st.selectbox(
+            "Status", options=status_options,
+            index=status_options.index(current["voter_status"]) if current["voter_status"] in status_options else 0,
+            key=f"status_{kp}",
+        )
+        v_anon = st.checkbox(
+            "Anonymous by default?", value=bool(current["is_anonymous"]), key=f"anon_{kp}",
+            help="Pre-fills the Anonymous box when loading this voter's ballots.",
+        )
+        allow_dup_voter = st.checkbox("Allow a duplicate name", value=False, key=f"dup_{kp}")
 
-    with right_col:
-        st.subheader("Edit Player", divider="red")
-        # TODO: record selector (e.g. selectbox by player_name)
-        # TODO: conditional form/fields once a record is selected
-        # TODO: update logic
+        voter_submit = st.form_submit_button("Submit" if is_new_voter else "Update Voter")
 
-#%% Manage BBWAA Ballot (add left, edit right)
-elif page == "Manage BBWAA Ballot":
-    left_col, right_col = st.columns(2, gap="medium")
+    if voter_submit:
+        record = {
+            "voter_first": _clean_text(v_first),
+            "voter_middle": _clean_text(v_middle),
+            "voter_last": _clean_text(v_last),
+            "voter_suffix": _clean_text(v_suffix),
+            "first_eligible": _clean_int(v_first_eligible),
+            "last_voted": _clean_int(v_last_voted),
+            "voter_status": v_status,
+            "is_anonymous": bool(v_anon),
+        }
+        new_name = _full_name(record["voter_first"], record["voter_middle"], record["voter_last"], record["voter_suffix"])
+        others = voters if is_new_voter else voters[voters["voter_id"] != picked_voter]
+        name_changed = is_new_voter or new_name.lower() != str(current["voter_name"]).lower()
+        name_taken = name_changed and new_name.lower() in set(others["voter_name"].str.lower())
 
-    with left_col:
-        st.subheader("Add BBWAA Ballot", divider="red")
-        with st.form("add_bbwaa_ballot", clear_on_submit=True, enter_to_submit=False, border=True):
-            # TODO: fields go here, e.g. year, player_id select
-            add_bbwaa_ballot_submit = st.form_submit_button(label="Submit")
+        if not record["voter_last"]:
+            st.error("Last name is required.")
+        elif name_taken and not allow_dup_voter:
+            st.error(
+                f"A voter named {new_name} already exists. Pick them from the Voter list to edit, "
+                "or tick “Allow a duplicate name” if this really is a different person."
+                if is_new_voter else
+                f"Another voter is already named {new_name}. Tick “Allow a duplicate name” to save anyway."
+            )
+        else:
+            with neon.session as session:
+                if is_new_voter:
+                    saved_id = session.execute(
+                        text("""
+                            INSERT INTO voters (voter_first, voter_middle, voter_last, voter_suffix,
+                                                first_eligible, last_voted, voter_status, is_anonymous)
+                            VALUES (:voter_first, :voter_middle, :voter_last, :voter_suffix,
+                                    :first_eligible, :last_voted, :voter_status, :is_anonymous)
+                            RETURNING voter_id
+                        """),
+                        record,
+                    ).scalar_one()
+                else:
+                    session.execute(
+                        text("""
+                            UPDATE voters
+                            SET voter_first = :voter_first, voter_middle = :voter_middle,
+                                voter_last = :voter_last, voter_suffix = :voter_suffix,
+                                first_eligible = :first_eligible, last_voted = :last_voted,
+                                voter_status = :voter_status, is_anonymous = :is_anonymous
+                            WHERE voter_id = :voter_id
+                        """),
+                        {**record, "voter_id": int(picked_voter)},
+                    )
+                    saved_id = int(picked_voter)
+                session.commit()
+            _saved(
+                "voter",
+                f"Voter {new_name} {'added' if is_new_voter else 'updated'}.",
+                select_key="voter_pick", select_value=saved_id,
+            )
 
-        if add_bbwaa_ballot_submit:
-            # TODO: build dict + insert into "bbwaa_ballots"
-            pass
+#%% Manage Players (add new or edit existing)
+elif page == "Manage Players":
+    st.subheader("Manage Players", divider="red")
+    _show_flash("player")
 
-    with right_col:
-        st.subheader("Edit BBWAA Ballot", divider="red")
-        # TODO: record selector (e.g. selectbox by year + player)
-        # TODO: conditional form/fields once a record is selected
-        # TODO: update logic
+    players_sorted = players.sort_values(["player_last", "player_first"], na_position="last")
+    player_labels = {
+        int(r.player_id): (
+            f"{r.player_name} (first ballot {int(r.first_year_on_ballot)})"
+            if pd.notna(r.first_year_on_ballot) else r.player_name
+        )
+        for r in players_sorted.itertuples(index=False)
+    }
+    _apply_pending_selection("player_pick")
+    picked_player = st.selectbox(
+        "Player",
+        options=[NEW] + list(player_labels.keys()),
+        format_func=lambda pid: "Add New Player" if pid == NEW else player_labels[pid],
+        key="player_pick",
+    )
+    is_new_player = picked_player == NEW
+
+    if is_new_player:
+        current = {
+            "player_first": "", "player_middle": "", "player_last": "", "player_suffix": "",
+            "first_year_on_ballot": None, "bref_id": "", "fangraphs_id": "", "mlb_id": "",
+        }
+    else:
+        current = players.loc[players["player_id"] == picked_player].iloc[0].to_dict()
+        st.warning(
+            f"You are editing {current['player_name']}. Submitting will update this existing player."
+        )
+
+    def _txt(v):
+        return "" if v is None or (isinstance(v, float) and pd.isna(v)) else str(v)
+
+    kp = f"player_{picked_player}_{_rev('player')}"
+
+    with st.form("player_form", enter_to_submit=False, border=True):
+        c1, c2 = st.columns(2)
+        with c1:
+            p_first = st.text_input("First name", value=_txt(current["player_first"]), key=f"first_{kp}")
+            p_last = st.text_input("Last name *", value=_txt(current["player_last"]), key=f"last_{kp}")
+        with c2:
+            p_middle = st.text_input("Middle", value=_txt(current["player_middle"]), key=f"middle_{kp}")
+            p_suffix = st.text_input("Suffix", value=_txt(current["player_suffix"]), key=f"suffix_{kp}")
+
+        p_first_year = st.number_input(
+            "First year on ballot",
+            value=int(current["first_year_on_ballot"]) if pd.notna(current["first_year_on_ballot"]) else None,
+            min_value=1936, max_value=2100, step=1, format="%d", key=f"fyear_{kp}",
+        )
+
+        c3, c4, c5 = st.columns(3)
+        with c3:
+            p_bref = st.text_input("Baseball-Reference ID", value=_txt(current["bref_id"]), key=f"bref_{kp}")
+        with c4:
+            p_fg = st.text_input("FanGraphs ID", value=_txt(current["fangraphs_id"]), key=f"fg_{kp}")
+        with c5:
+            p_mlb = st.text_input("MLB ID", value=_txt(current["mlb_id"]), key=f"mlb_{kp}")
+
+        allow_dup_player = st.checkbox("Allow a duplicate name", value=False, key=f"dup_{kp}")
+
+        player_submit = st.form_submit_button("Submit" if is_new_player else "Update Player")
+
+    if is_new_player:
+        st.caption("To put a new player on a year's ballot, add them here, then use Manage BBWAA Ballots.")
+
+    if player_submit:
+        record = {
+            "player_first": _clean_text(p_first),
+            "player_middle": _clean_text(p_middle),
+            "player_last": _clean_text(p_last),
+            "player_suffix": _clean_text(p_suffix),
+            "first_year_on_ballot": _clean_int(p_first_year),
+            "bref_id": _clean_text(p_bref),
+            "fangraphs_id": _clean_text(p_fg),
+            "mlb_id": _clean_text(p_mlb),
+        }
+        new_name = _full_name(record["player_first"], record["player_middle"], record["player_last"], record["player_suffix"])
+        others = players if is_new_player else players[players["player_id"] != picked_player]
+        name_changed = is_new_player or new_name.lower() != str(current["player_name"]).lower()
+        name_taken = name_changed and new_name.lower() in set(others["player_name"].str.lower())
+
+        if not record["player_last"]:
+            st.error("Last name is required.")
+        elif name_taken and not allow_dup_player:
+            st.error(
+                f"A player named {new_name} already exists. Pick them from the Player list to edit, "
+                "or tick “Allow a duplicate name” if this really is a different player."
+                if is_new_player else
+                f"Another player is already named {new_name}. Tick “Allow a duplicate name” to save anyway."
+            )
+        else:
+            with neon.session as session:
+                if is_new_player:
+                    saved_id = session.execute(
+                        text("""
+                            INSERT INTO players (player_first, player_middle, player_last, player_suffix,
+                                                 first_year_on_ballot, bref_id, fangraphs_id, mlb_id)
+                            VALUES (:player_first, :player_middle, :player_last, :player_suffix,
+                                    :first_year_on_ballot, :bref_id, :fangraphs_id, :mlb_id)
+                            RETURNING player_id
+                        """),
+                        record,
+                    ).scalar_one()
+                else:
+                    session.execute(
+                        text("""
+                            UPDATE players
+                            SET player_first = :player_first, player_middle = :player_middle,
+                                player_last = :player_last, player_suffix = :player_suffix,
+                                first_year_on_ballot = :first_year_on_ballot,
+                                bref_id = :bref_id, fangraphs_id = :fangraphs_id, mlb_id = :mlb_id
+                            WHERE player_id = :player_id
+                        """),
+                        {**record, "player_id": int(picked_player)},
+                    )
+                    saved_id = int(picked_player)
+                session.commit()
+            _saved(
+                "player",
+                f"Player {new_name} {'added' if is_new_player else 'updated'}.",
+                select_key="player_pick", select_value=saved_id,
+            )
+
+#%% Manage BBWAA Ballots (create a new year's ballot or edit an existing year's)
+elif page == "Manage BBWAA Ballots":
+    st.subheader("Manage BBWAA Ballots", divider="red")
+    _show_flash("bbwaa")
+
+    existing_years = sorted((int(y) for y in bbwaa_ballots["year"].unique()), reverse=True)
+    _apply_pending_selection("bbwaa_pick")
+    picked_year = st.selectbox(
+        "Ballot year",
+        options=[NEW] + existing_years,
+        format_func=lambda y: "Add New BBWAA Ballot" if y == NEW else str(y),
+        key="bbwaa_pick",
+    )
+
+    if picked_year == NEW:
+        target_year = int(st.number_input(
+            "Year for the new ballot",
+            value=(existing_years[0] + 1) if existing_years else datetime.now().year,
+            min_value=1936, max_value=2100, step=1, format="%d", key="bbwaa_new_year",
+        ))
+    else:
+        target_year = int(picked_year)
+
+    year_exists = target_year in existing_years
+    current_rows = bbwaa_ballots[bbwaa_ballots["year"] == target_year]
+    current_ids = set(int(p) for p in current_rows["player_id"].dropna())
+
+    if year_exists:
+        st.warning(
+            f"A {target_year} BBWAA ballot already exists ({len(current_ids)} players). "
+            "Submitting will update it: players you add are put on the ballot, players you remove are taken off."
+        )
+        default_ids = current_ids
+    else:
+        # Start a new year from the holdovers on the most recent earlier ballot
+        prior_years = [y for y in existing_years if y < target_year]
+        if prior_years:
+            prior = prior_years[0]
+            default_ids, dropped = _holdovers(prior, target_year)
+            st.info(
+                f"Pre-filled with {len(default_ids)} holdovers from the {prior} ballot. "
+                "Add the first-year players, and check the list before submitting."
+            )
+            if dropped:
+                with st.expander(f"{len(dropped)} players from {prior} left off"):
+                    st.markdown("\n".join(f"- {name}: {why}" for name, why in dropped))
+        else:
+            default_ids = set()
+
+    name_by_id = {int(k): v for k, v in players.set_index("player_id")["player_name"].items()}
+    all_player_ids = sorted(name_by_id, key=lambda pid: (name_by_id[pid] or "").split()[-1:] + [name_by_id[pid] or ""])
+    kp = f"bbwaa_{target_year}_{_rev('bbwaa')}"
+
+    with st.form("bbwaa_form", enter_to_submit=False, border=True):
+        st.subheader(f"{target_year} BBWAA Ballot", divider="red")
+        chosen_ids = st.multiselect(
+            "Players on the ballot",
+            options=all_player_ids,
+            default=[pid for pid in all_player_ids if pid in default_ids],
+            format_func=lambda pid: name_by_id[pid],
+            key=f"players_{kp}",
+        )
+        st.caption("Missing someone? Add them under Manage Players first.")
+        bbwaa_submit = st.form_submit_button("Update Ballot" if year_exists else "Submit")
+
+    if bbwaa_submit:
+        chosen = set(int(p) for p in chosen_ids)
+        to_add = sorted(chosen - current_ids)
+        to_remove = sorted(current_ids - chosen)
+
+        if not chosen:
+            st.error("Pick at least one player.")
+        elif not to_add and not to_remove:
+            st.info("No changes to save.")
+        else:
+            with neon.session as session:
+                # Players can't be taken off a ballot once a voter has selected them
+                blocked = []
+                if to_remove:
+                    blocked = session.execute(
+                        text("""
+                            SELECT DISTINCT p.player_name
+                            FROM votes v JOIN players p USING (player_id)
+                            WHERE v.year = :year AND v.player_id = ANY(:pids) AND v.is_player_selected
+                            ORDER BY p.player_name
+                        """),
+                        {"year": target_year, "pids": to_remove},
+                    ).scalars().all()
+
+                if blocked:
+                    st.error(
+                        "Nothing was saved. These players have votes on "
+                        f"{target_year} ballots, so they can't be removed: {', '.join(blocked)}. "
+                        "Unselect them on those voters' ballots first (Manage Ballots)."
+                    )
+                else:
+                    if to_remove:
+                        # Unselected placeholder vote rows go with the ballot entry
+                        session.execute(
+                            text("DELETE FROM votes WHERE year = :year AND player_id = ANY(:pids)"),
+                            {"year": target_year, "pids": to_remove},
+                        )
+                        session.execute(
+                            text("DELETE FROM bbwaa_ballots WHERE year = :year AND player_id = ANY(:pids)"),
+                            {"year": target_year, "pids": to_remove},
+                        )
+                    for pid in to_add:
+                        bbwaa_id = session.execute(
+                            text("""
+                                INSERT INTO bbwaa_ballots (year, player_id)
+                                VALUES (:year, :player_id)
+                                RETURNING bbwaa_ballot_id
+                            """),
+                            {"year": target_year, "player_id": pid},
+                        ).scalar_one()
+                        # Voters who already submitted this year get an unselected row for the new player,
+                        # carrying over that ballot's settings, so every ballot covers the full player list
+                        session.execute(
+                            text("""
+                                INSERT INTO votes (
+                                    ballot_id, bbwaa_ballot_id, year, voter_id, player_id,
+                                    is_player_selected, is_pre_announcement,
+                                    is_verified, include_change_color, include_in_change_total
+                                )
+                                SELECT DISTINCT ON (v.ballot_id)
+                                    v.ballot_id, :bbwaa_ballot_id, v.year, v.voter_id, :player_id,
+                                    false, v.is_pre_announcement,
+                                    v.is_verified, v.include_change_color, v.include_in_change_total
+                                FROM votes v
+                                WHERE v.year = :year
+                                AND NOT EXISTS (
+                                    SELECT 1 FROM votes w
+                                    WHERE w.ballot_id = v.ballot_id AND w.player_id = :player_id
+                                )
+                                ORDER BY v.ballot_id, v.vote_id
+                            """),
+                            {"bbwaa_ballot_id": bbwaa_id, "player_id": pid, "year": target_year},
+                        )
+                        # Fill in a missing first year on ballot
+                        session.execute(
+                            text("""
+                                UPDATE players SET first_year_on_ballot = :year
+                                WHERE player_id = :player_id AND first_year_on_ballot IS NULL
+                            """),
+                            {"year": target_year, "player_id": pid},
+                        )
+                    session.commit()
+
+                    parts = []
+                    if to_add:
+                        parts.append(f"added {len(to_add)}")
+                    if to_remove:
+                        parts.append(f"removed {len(to_remove)}")
+                    _saved(
+                        "bbwaa",
+                        f"{target_year} BBWAA ballot {'updated' if year_exists else 'created'}: "
+                        f"{' and '.join(parts)} player(s), {len(chosen)} on the ballot.",
+                        select_key="bbwaa_pick", select_value=target_year,
+                    )
