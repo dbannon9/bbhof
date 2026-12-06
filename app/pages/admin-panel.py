@@ -25,12 +25,12 @@ st.title("Admin Panel")
 #%% Page Selector
 page = st.selectbox(
     "What would you like to do?",
-    options=["Manage Ballots", "Manage Voter", "Manage Player", "Manage BBWAA Ballot"],
+    options=["Manage Ballots", "Manage Voters", "Manage Players", "Manage BBWAA Ballots"],
     key="admin_page",
 )
 
 #%% Shared helpers for the add/edit sections below
-NEW = "__new__"  # selectbox sentinel for "create a new record"
+NEW = "__new__"  # selectbox sentinel for "Add New ..."
 
 
 def _clean_text(value):
@@ -72,6 +72,63 @@ def _show_flash(section):
 def _full_name(first, middle, last, suffix):
     """Same rule as the generated voter_name / player_name columns."""
     return " ".join(" ".join(p or "" for p in (first, middle, last, suffix)).split())
+
+
+# BBWAA eligibility rules used to pre-fill a new year's ballot
+ELECTION_PCT = 75.0      # elected, so off the ballot
+MIN_PCT_TO_STAY = 5.0    # under 5% drops off the next year
+MAX_YEARS = 10           # since 2015
+MAX_YEARS_OLD_RULE = 15  # before 2015, and for players grandfathered in 2015
+
+
+def _max_years(target_year, first_year):
+    """Players in years 11-15 in 2015 (first ballot 2005 or earlier) kept the old 15-year limit."""
+    if target_year < 2015:
+        return MAX_YEARS_OLD_RULE
+    if first_year is not None and first_year <= 2005:
+        return MAX_YEARS_OLD_RULE
+    return MAX_YEARS
+
+
+def _holdovers(prior_year, target_year):
+    """Players from prior_year's ballot who stay on target_year's ballot, plus (name, reason) for those who don't.
+
+    Vote share matches the public tracker table: selected / ballots that list the player.
+    """
+    with neon.session as session:
+        rows = session.execute(
+            text("""
+                SELECT b.player_id, p.player_name, p.first_year_on_ballot,
+                       (SELECT count(DISTINCT z.year) FROM bbwaa_ballots z
+                        WHERE z.player_id = b.player_id AND z.year < :target) AS prior_appearances,
+                       count(v.vote_id) FILTER (WHERE v.is_player_selected) AS selected,
+                       count(v.vote_id) AS on_ballot
+                FROM bbwaa_ballots b
+                JOIN players p USING (player_id)
+                LEFT JOIN votes v ON v.player_id = b.player_id AND v.year = b.year
+                WHERE b.year = :prior
+                GROUP BY b.player_id, p.player_name, p.first_year_on_ballot
+                ORDER BY p.player_name
+            """),
+            {"prior": prior_year, "target": target_year},
+        ).mappings().all()
+
+    keep, dropped = set(), []
+    for r in rows:
+        first_year = int(r["first_year_on_ballot"]) if r["first_year_on_ballot"] is not None else None
+        years_on = (target_year - first_year + 1) if first_year else (int(r["prior_appearances"]) + 1)
+        limit = _max_years(target_year, first_year)
+        pct = 100.0 * r["selected"] / r["on_ballot"] if r["on_ballot"] else None
+
+        if pct is not None and pct >= ELECTION_PCT:
+            dropped.append((r["player_name"], f"elected ({pct:.1f}% of public ballots in {prior_year})"))
+        elif pct is not None and pct < MIN_PCT_TO_STAY:
+            dropped.append((r["player_name"], f"under {MIN_PCT_TO_STAY:g}% ({pct:.1f}% of public ballots in {prior_year})"))
+        elif years_on > limit:
+            dropped.append((r["player_name"], f"would be year {years_on}, past the {limit}-year limit"))
+        else:
+            keep.add(int(r["player_id"]))
+    return keep, dropped
 
 
 #%% Manage Ballots (full width: add + edit in one)
@@ -278,9 +335,9 @@ if page == "Manage Ballots":
         )
         st.rerun()
 
-#%% Manage Voter (add new or edit existing)
-elif page == "Manage Voter":
-    st.subheader("Add / Edit Voter", divider="red")
+#%% Manage Voters (add new or edit existing)
+elif page == "Manage Voters":
+    st.subheader("Manage Voters", divider="red")
     _show_flash("voter")
 
     voters_sorted = voters.sort_values(["voter_last", "voter_first"], na_position="last")
@@ -291,7 +348,7 @@ elif page == "Manage Voter":
     picked_voter = st.selectbox(
         "Voter",
         options=[NEW] + list(voter_labels.keys()),
-        format_func=lambda vid: "➕ New voter" if vid == NEW else voter_labels[vid],
+        format_func=lambda vid: "Add New Voter" if vid == NEW else voter_labels[vid],
         key="voter_pick",
     )
     is_new_voter = picked_voter == NEW
@@ -403,9 +460,9 @@ elif page == "Manage Voter":
                 select_key="voter_pick", select_value=saved_id,
             )
 
-#%% Manage Player (add new or edit existing)
-elif page == "Manage Player":
-    st.subheader("Add / Edit Player", divider="red")
+#%% Manage Players (add new or edit existing)
+elif page == "Manage Players":
+    st.subheader("Manage Players", divider="red")
     _show_flash("player")
 
     players_sorted = players.sort_values(["player_last", "player_first"], na_position="last")
@@ -420,7 +477,7 @@ elif page == "Manage Player":
     picked_player = st.selectbox(
         "Player",
         options=[NEW] + list(player_labels.keys()),
-        format_func=lambda pid: "➕ New player" if pid == NEW else player_labels[pid],
+        format_func=lambda pid: "Add New Player" if pid == NEW else player_labels[pid],
         key="player_pick",
     )
     is_new_player = picked_player == NEW
@@ -469,7 +526,7 @@ elif page == "Manage Player":
         player_submit = st.form_submit_button("Submit" if is_new_player else "Update Player")
 
     if is_new_player:
-        st.caption("To put a new player on a year's ballot, add them here, then use Manage BBWAA Ballot.")
+        st.caption("To put a new player on a year's ballot, add them here, then use Manage BBWAA Ballots.")
 
     if player_submit:
         record = {
@@ -529,9 +586,9 @@ elif page == "Manage Player":
                 select_key="player_pick", select_value=saved_id,
             )
 
-#%% Manage BBWAA Ballot (create a new year's ballot or edit an existing year's)
-elif page == "Manage BBWAA Ballot":
-    st.subheader("Add / Edit BBWAA Ballot", divider="red")
+#%% Manage BBWAA Ballots (create a new year's ballot or edit an existing year's)
+elif page == "Manage BBWAA Ballots":
+    st.subheader("Manage BBWAA Ballots", divider="red")
     _show_flash("bbwaa")
 
     existing_years = sorted((int(y) for y in bbwaa_ballots["year"].unique()), reverse=True)
@@ -539,7 +596,7 @@ elif page == "Manage BBWAA Ballot":
     picked_year = st.selectbox(
         "Ballot year",
         options=[NEW] + existing_years,
-        format_func=lambda y: "➕ New year" if y == NEW else str(y),
+        format_func=lambda y: "Add New BBWAA Ballot" if y == NEW else str(y),
         key="bbwaa_pick",
     )
 
@@ -563,15 +620,18 @@ elif page == "Manage BBWAA Ballot":
         )
         default_ids = current_ids
     else:
-        # Start a new year from the most recent earlier ballot, so holdovers are pre-filled
+        # Start a new year from the holdovers on the most recent earlier ballot
         prior_years = [y for y in existing_years if y < target_year]
         if prior_years:
             prior = prior_years[0]
-            default_ids = set(int(p) for p in bbwaa_ballots.loc[bbwaa_ballots["year"] == prior, "player_id"].dropna())
+            default_ids, dropped = _holdovers(prior, target_year)
             st.info(
-                f"Pre-filled with the {prior} ballot as a starting point. Remove players who are no longer "
-                "eligible and add the newcomers."
+                f"Pre-filled with {len(default_ids)} holdovers from the {prior} ballot. "
+                "Add the first-year players, and check the list before submitting."
             )
+            if dropped:
+                with st.expander(f"{len(dropped)} players from {prior} left off"):
+                    st.markdown("\n".join(f"- {name}: {why}" for name, why in dropped))
         else:
             default_ids = set()
 
@@ -588,7 +648,7 @@ elif page == "Manage BBWAA Ballot":
             format_func=lambda pid: name_by_id[pid],
             key=f"players_{kp}",
         )
-        st.caption("Missing someone? Add them under Manage Player first.")
+        st.caption("Missing someone? Add them under Manage Players first.")
         bbwaa_submit = st.form_submit_button("Update Ballot" if year_exists else "Submit")
 
     if bbwaa_submit:
