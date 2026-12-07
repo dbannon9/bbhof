@@ -356,7 +356,7 @@ elif page == "Manage Voters":
     if is_new_voter:
         current = {
             "voter_first": "", "voter_middle": "", "voter_last": "", "voter_suffix": "",
-            "first_eligible": None, "last_voted": None,
+            "first_eligible": None,
             "voter_status": "Active", "is_anonymous": False,
         }
     else:
@@ -377,17 +377,10 @@ elif page == "Manage Voters":
             v_middle = st.text_input("Middle", value=current["voter_middle"] or "", key=f"middle_{kp}")
             v_suffix = st.text_input("Suffix", value=current["voter_suffix"] or "", key=f"suffix_{kp}")
 
-        c3, c4 = st.columns(2)
-        with c3:
-            v_first_eligible = st.number_input(
-                "First eligible (year)", value=int(current["first_eligible"]) if pd.notna(current["first_eligible"]) else None,
-                min_value=1900, max_value=2100, step=1, format="%d", key=f"elig_{kp}",
-            )
-        with c4:
-            v_last_voted = st.number_input(
-                "Last voted (year)", value=int(current["last_voted"]) if pd.notna(current["last_voted"]) else None,
-                min_value=1900, max_value=2100, step=1, format="%d", key=f"lastv_{kp}",
-            )
+        v_first_eligible = st.number_input(
+            "First eligible (year)", value=int(current["first_eligible"]) if pd.notna(current["first_eligible"]) else None,
+            min_value=1900, max_value=2100, step=1, format="%d", key=f"elig_{kp}",
+        )
 
         v_status = st.selectbox(
             "Status", options=status_options,
@@ -409,7 +402,6 @@ elif page == "Manage Voters":
             "voter_last": _clean_text(v_last),
             "voter_suffix": _clean_text(v_suffix),
             "first_eligible": _clean_int(v_first_eligible),
-            "last_voted": _clean_int(v_last_voted),
             "voter_status": v_status,
             "is_anonymous": bool(v_anon),
         }
@@ -433,9 +425,9 @@ elif page == "Manage Voters":
                     saved_id = session.execute(
                         text("""
                             INSERT INTO voters (voter_first, voter_middle, voter_last, voter_suffix,
-                                                first_eligible, last_voted, voter_status, is_anonymous)
+                                                first_eligible, voter_status, is_anonymous)
                             VALUES (:voter_first, :voter_middle, :voter_last, :voter_suffix,
-                                    :first_eligible, :last_voted, :voter_status, :is_anonymous)
+                                    :first_eligible, :voter_status, :is_anonymous)
                             RETURNING voter_id
                         """),
                         record,
@@ -446,7 +438,7 @@ elif page == "Manage Voters":
                             UPDATE voters
                             SET voter_first = :voter_first, voter_middle = :voter_middle,
                                 voter_last = :voter_last, voter_suffix = :voter_suffix,
-                                first_eligible = :first_eligible, last_voted = :last_voted,
+                                first_eligible = :first_eligible,
                                 voter_status = :voter_status, is_anonymous = :is_anonymous
                             WHERE voter_id = :voter_id
                         """),
@@ -485,7 +477,8 @@ elif page == "Manage Players":
     if is_new_player:
         current = {
             "player_first": "", "player_middle": "", "player_last": "", "player_suffix": "",
-            "first_year_on_ballot": None, "bref_id": "", "fangraphs_id": "", "mlb_id": "",
+            # New players default to the next ballot year
+            "first_year_on_ballot": (int(bbwaa_ballots["year"].max()) + 1) if not bbwaa_ballots.empty else None,
         }
     else:
         current = players.loc[players["player_id"] == picked_player].iloc[0].to_dict()
@@ -513,14 +506,6 @@ elif page == "Manage Players":
             min_value=1936, max_value=2100, step=1, format="%d", key=f"fyear_{kp}",
         )
 
-        c3, c4, c5 = st.columns(3)
-        with c3:
-            p_bref = st.text_input("Baseball-Reference ID", value=_txt(current["bref_id"]), key=f"bref_{kp}")
-        with c4:
-            p_fg = st.text_input("FanGraphs ID", value=_txt(current["fangraphs_id"]), key=f"fg_{kp}")
-        with c5:
-            p_mlb = st.text_input("MLB ID", value=_txt(current["mlb_id"]), key=f"mlb_{kp}")
-
         allow_dup_player = st.checkbox("Allow a duplicate name", value=False, key=f"dup_{kp}")
 
         player_submit = st.form_submit_button("Submit" if is_new_player else "Update Player")
@@ -535,9 +520,6 @@ elif page == "Manage Players":
             "player_last": _clean_text(p_last),
             "player_suffix": _clean_text(p_suffix),
             "first_year_on_ballot": _clean_int(p_first_year),
-            "bref_id": _clean_text(p_bref),
-            "fangraphs_id": _clean_text(p_fg),
-            "mlb_id": _clean_text(p_mlb),
         }
         new_name = _full_name(record["player_first"], record["player_middle"], record["player_last"], record["player_suffix"])
         others = players if is_new_player else players[players["player_id"] != picked_player]
@@ -559,9 +541,9 @@ elif page == "Manage Players":
                     saved_id = session.execute(
                         text("""
                             INSERT INTO players (player_first, player_middle, player_last, player_suffix,
-                                                 first_year_on_ballot, bref_id, fangraphs_id, mlb_id)
+                                                 first_year_on_ballot)
                             VALUES (:player_first, :player_middle, :player_last, :player_suffix,
-                                    :first_year_on_ballot, :bref_id, :fangraphs_id, :mlb_id)
+                                    :first_year_on_ballot)
                             RETURNING player_id
                         """),
                         record,
@@ -572,8 +554,7 @@ elif page == "Manage Players":
                             UPDATE players
                             SET player_first = :player_first, player_middle = :player_middle,
                                 player_last = :player_last, player_suffix = :player_suffix,
-                                first_year_on_ballot = :first_year_on_ballot,
-                                bref_id = :bref_id, fangraphs_id = :fangraphs_id, mlb_id = :mlb_id
+                                first_year_on_ballot = :first_year_on_ballot
                             WHERE player_id = :player_id
                         """),
                         {**record, "player_id": int(picked_player)},
@@ -620,20 +601,26 @@ elif page == "Manage BBWAA Ballots":
         )
         default_ids = current_ids
     else:
-        # Start a new year from the holdovers on the most recent earlier ballot
+        # Start a new year from the holdovers on the most recent earlier ballot,
+        # plus players whose first year on the ballot is this year
+        first_timers = set(
+            int(p) for p in players.loc[players["first_year_on_ballot"] == target_year, "player_id"]
+        )
         prior_years = [y for y in existing_years if y < target_year]
         if prior_years:
             prior = prior_years[0]
-            default_ids, dropped = _holdovers(prior, target_year)
-            st.info(
-                f"Pre-filled with {len(default_ids)} holdovers from the {prior} ballot. "
-                "Add the first-year players, and check the list before submitting."
-            )
-            if dropped:
-                with st.expander(f"{len(dropped)} players from {prior} left off"):
-                    st.markdown("\n".join(f"- {name}: {why}" for name, why in dropped))
+            holdovers, dropped = _holdovers(prior, target_year)
         else:
-            default_ids = set()
+            prior, holdovers, dropped = None, set(), []
+        default_ids = holdovers | first_timers
+        source = f"{len(holdovers)} holdovers from the {prior} ballot and " if prior else ""
+        st.info(
+            f"Pre-filled with {source}{len(first_timers - holdovers)} first-year players "
+            f"(first year on ballot = {target_year}). Check the list before submitting."
+        )
+        if dropped:
+            with st.expander(f"{len(dropped)} players from {prior} left off"):
+                st.markdown("\n".join(f"- {name}: {why}" for name, why in dropped))
 
     name_by_id = {int(k): v for k, v in players.set_index("player_id")["player_name"].items()}
     all_player_ids = sorted(name_by_id, key=lambda pid: (name_by_id[pid] or "").split()[-1:] + [name_by_id[pid] or ""])
