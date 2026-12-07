@@ -18,6 +18,8 @@ st.set_page_config(page_title="Baseball Hall of Fame Tracker",layout="centered")
 players = fetch_table_data(table_name='players')
 voters = fetch_table_data(table_name='voters')
 bbwaa_ballots = fetch_table_data(table_name='bbwaa_ballots')
+# One row per ballot year: expected number of ballots and the BBWAA's ballot link
+ballot_year = neon.query("SELECT year, expected_voters, bbwaa_ballots_link FROM ballot_year", ttl=0)
 
 #%% Headers Display
 st.title("Admin Panel")
@@ -626,6 +628,16 @@ elif page == "Manage BBWAA Ballots":
     all_player_ids = sorted(name_by_id, key=lambda pid: (name_by_id[pid] or "").split()[-1:] + [name_by_id[pid] or ""])
     kp = f"bbwaa_{target_year}_{_rev('bbwaa')}"
 
+    year_info = ballot_year[ballot_year["year"] == target_year]
+    cur_expected = (
+        _clean_int(year_info["expected_voters"].iloc[0])
+        if not year_info.empty and pd.notna(year_info["expected_voters"].iloc[0]) else None
+    )
+    cur_link = (
+        year_info["bbwaa_ballots_link"].iloc[0]
+        if not year_info.empty and pd.notna(year_info["bbwaa_ballots_link"].iloc[0]) else None
+    )
+
     with st.form("bbwaa_form", enter_to_submit=False, border=True):
         st.subheader(f"{target_year} BBWAA Ballot", divider="red")
         chosen_ids = st.multiselect(
@@ -636,16 +648,28 @@ elif page == "Manage BBWAA Ballots":
             key=f"players_{kp}",
         )
         st.caption("Missing someone? Add them under Manage Players first.")
+        st.subheader("Ballot Year Details", divider="red")
+        expected_in = st.number_input(
+            "Expected number of ballots",
+            value=cur_expected, min_value=0, step=1, format="%d",
+            placeholder="Not set", key=f"expected_{kp}",
+        )
+        link_in = st.text_input(
+            "BBWAA ballots link", value=cur_link or "", key=f"link_{kp}",
+        )
         bbwaa_submit = st.form_submit_button("Update Ballot" if year_exists else "Submit")
 
     if bbwaa_submit:
         chosen = set(int(p) for p in chosen_ids)
         to_add = sorted(chosen - current_ids)
         to_remove = sorted(current_ids - chosen)
+        new_expected = _clean_int(expected_in)
+        new_link = _clean_text(link_in)
+        year_changed = year_info.empty or (new_expected, new_link) != (cur_expected, cur_link)
 
         if not chosen:
             st.error("Pick at least one player.")
-        elif not to_add and not to_remove:
+        elif not to_add and not to_remove and not year_changed:
             st.info("No changes to save.")
         else:
             with neon.session as session:
@@ -719,16 +743,29 @@ elif page == "Manage BBWAA Ballots":
                             """),
                             {"year": target_year, "player_id": pid},
                         )
+                    # Each ballot year has one ballot_year row; create it or update it
+                    session.execute(
+                        text("""
+                            INSERT INTO ballot_year (year, expected_voters, bbwaa_ballots_link)
+                            VALUES (:year, :expected, :link)
+                            ON CONFLICT (year) DO UPDATE
+                            SET expected_voters = EXCLUDED.expected_voters,
+                                bbwaa_ballots_link = EXCLUDED.bbwaa_ballots_link
+                        """),
+                        {"year": target_year, "expected": new_expected, "link": new_link},
+                    )
                     session.commit()
 
                     parts = []
                     if to_add:
-                        parts.append(f"added {len(to_add)}")
+                        parts.append(f"added {len(to_add)} player(s)")
                     if to_remove:
-                        parts.append(f"removed {len(to_remove)}")
+                        parts.append(f"removed {len(to_remove)} player(s)")
+                    if year_changed:
+                        parts.append("saved ballot year details")
                     _saved(
                         "bbwaa",
                         f"{target_year} BBWAA ballot {'updated' if year_exists else 'created'}: "
-                        f"{' and '.join(parts)} player(s), {len(chosen)} on the ballot.",
+                        f"{' and '.join(parts)}; {len(chosen)} players on the ballot.",
                         select_key="bbwaa_pick", select_value=target_year,
                     )
