@@ -1,7 +1,7 @@
 #%% Imports & connections
 import streamlit as st
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, date
 from sqlalchemy import text
 from utils import fetch_table_data, check_password
 neon = st.connection("neon",type="sql")
@@ -172,7 +172,7 @@ if page == "Manage Ballots":
         # One row per voter per year in ballots; one row per player in votes
         existing_ballot = session.execute(
             text("""
-                SELECT ballot_id, is_anonymous, link_to_ballot
+                SELECT ballot_id, is_anonymous, link_to_ballot, added_date
                 FROM ballots
                 WHERE voter_id = :voter_id AND year = :year
             """),
@@ -201,6 +201,8 @@ if page == "Manage Ballots":
         defaults = {
             "is_anonymous": bool(existing_ballot["is_anonymous"]) if existing_ballot else False,
             "link_to_ballot": (existing_ballot["link_to_ballot"] or "") if existing_ballot else "",
+            # Existing ballots show their saved date (blank if none was recorded)
+            "added_date": existing_ballot["added_date"] if existing_ballot else date.today(),
             "is_pre_announcement": bool(first["is_pre_announcement"]),
             "is_verified": bool(first["is_verified"]),
             "include_change_color": bool(first["include_change_color"]),
@@ -210,6 +212,7 @@ if page == "Manage Ballots":
         defaults = {
             "is_anonymous": bool(voter_anon_default.get(selected_voter_id, False)),
             "link_to_ballot": "",
+            "added_date": date.today(),
             "is_pre_announcement": False,
             "is_verified": False,
             "include_change_color": True,
@@ -238,6 +241,9 @@ if page == "Manage Ballots":
         )
         link_to_ballot = st.text_input(
             "Link to Ballot", value=defaults["link_to_ballot"], key=f"link_{key_prefix}"
+        )
+        added_date = st.date_input(
+            "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}"
         )
         is_pre_announcement = st.checkbox(
             "Pre-Announcement?", value=defaults["is_pre_announcement"], key=f"pre_{key_prefix}"
@@ -281,11 +287,12 @@ if page == "Manage Ballots":
             # Create or update the ballot (one per voter per year), then link votes to it
             ballot_id = session.execute(
                 text("""
-                    INSERT INTO ballots (year, voter_id, is_anonymous, link_to_ballot)
-                    VALUES (:year, :voter_id, :is_anonymous, :link_to_ballot)
+                    INSERT INTO ballots (year, voter_id, is_anonymous, link_to_ballot, added_date)
+                    VALUES (:year, :voter_id, :is_anonymous, :link_to_ballot, :added_date)
                     ON CONFLICT (year, voter_id) DO UPDATE
                     SET is_anonymous = EXCLUDED.is_anonymous,
-                        link_to_ballot = EXCLUDED.link_to_ballot
+                        link_to_ballot = EXCLUDED.link_to_ballot,
+                        added_date = EXCLUDED.added_date
                     RETURNING ballot_id
                 """),
                 {
@@ -293,6 +300,7 @@ if page == "Manage Ballots":
                     "voter_id": selected_voter_id,
                     "is_anonymous": bool(is_anonymous),
                     "link_to_ballot": link_to_ballot.strip() or None,
+                    "added_date": added_date,
                 },
             ).scalar_one()
             for row in to_update + to_insert:
