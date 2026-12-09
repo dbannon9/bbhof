@@ -141,12 +141,12 @@ if page == "Manage Ballots":
     if "ballot_flash" in st.session_state:
         st.success(st.session_state.pop("ballot_flash"))
 
-    # --- Year: from bbwaa_ballots, default to max ---
-    available_years = sorted(bbwaa_ballots['year'].unique().tolist())
+    # --- Year: from bbwaa_ballots, newest first (default) ---
+    available_years = sorted(bbwaa_ballots['year'].unique().tolist(), reverse=True)
     selected_year = st.selectbox(
         "Year",
         options=available_years,
-        index=len(available_years) - 1,
+        index=0,
     )
 
     # --- Voter: active voters only ---
