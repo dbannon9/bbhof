@@ -19,7 +19,9 @@ players = fetch_table_data(table_name='players')
 voters = fetch_table_data(table_name='voters')
 bbwaa_ballots = fetch_table_data(table_name='bbwaa_ballots')
 # One row per ballot year: expected number of ballots and the BBWAA's ballot link
-ballot_year = neon.query("SELECT year, expected_voters, bbwaa_ballots_link FROM ballot_year", ttl=0)
+ballot_year = neon.query(
+    "SELECT year, expected_voters, bbwaa_ballots_link, announcement_date FROM ballot_year", ttl=0
+)
 
 #%% Headers Display
 st.title("Admin Panel")
@@ -172,7 +174,7 @@ if page == "Manage Ballots":
         # One row per voter per year in ballots; one row per player in votes
         existing_ballot = session.execute(
             text("""
-                SELECT ballot_id, is_anonymous, link_to_ballot, added_date
+                SELECT ballot_id, is_anonymous, link_to_ballot, added_date, is_post_announcement
                 FROM ballots
                 WHERE voter_id = :voter_id AND year = :year
             """),
@@ -180,9 +182,7 @@ if page == "Manage Ballots":
         ).mappings().first()
         existing_rows = session.execute(
             text("""
-                SELECT player_id, is_player_selected,
-                    is_pre_announcement, is_verified,
-                    include_change_color, include_in_change_total
+                SELECT player_id, is_player_selected, is_verified
                 FROM votes
                 WHERE voter_id = :voter_id AND year = :year
             """),
@@ -203,24 +203,43 @@ if page == "Manage Ballots":
             "link_to_ballot": (existing_ballot["link_to_ballot"] or "") if existing_ballot else "",
             # Existing ballots show their saved date (blank if none was recorded)
             "added_date": existing_ballot["added_date"] if existing_ballot else date.today(),
-            "is_pre_announcement": bool(first["is_pre_announcement"]),
+            "is_post_announcement": bool(existing_ballot["is_post_announcement"]) if existing_ballot else None,
             "is_verified": bool(first["is_verified"]),
-            "include_change_color": bool(first["include_change_color"]),
-            "include_in_change_total": bool(first["include_in_change_total"]),
         }
     else:
         defaults = {
             "is_anonymous": bool(voter_anon_default.get(selected_voter_id, False)),
             "link_to_ballot": "",
             "added_date": date.today(),
-            "is_pre_announcement": False,
+            "is_post_announcement": None,
             "is_verified": False,
-            "include_change_color": True,
-            "include_in_change_total": True,
         }
 
     # Keys include year + voter so defaults refresh whenever either changes
     key_prefix = f"{selected_year}_{selected_voter_id}"
+
+    # Date Added sits outside the form so changing it updates the Post-Announcement default
+    added_date = st.date_input(
+        "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}"
+    )
+    year_row = ballot_year[ballot_year["year"] == int(selected_year)]
+    announcement_date = (
+        pd.to_datetime(year_row["announcement_date"].iloc[0]).date()
+        if not year_row.empty and pd.notna(year_row["announcement_date"].iloc[0]) else None
+    )
+    if (
+        defaults["is_post_announcement"] is not None
+        and added_date == defaults["added_date"]
+    ):
+        # Existing ballot with its saved date: keep the saved flag
+        post_default = defaults["is_post_announcement"]
+    else:
+        # Before the announcement date = pre; on or after = post
+        post_default = bool(announcement_date and added_date and added_date >= announcement_date)
+    if announcement_date:
+        st.caption(f"{selected_year} results were announced {announcement_date:%m/%d/%Y}.")
+    else:
+        st.caption(f"No announcement date set for {selected_year} (Manage BBWAA Ballots), so Post-Announcement defaults to off.")
 
     with st.form("add_ballot", clear_on_submit=True, enter_to_submit=False, border=True):
         st.subheader(f"{selected_year} BBWAA Ballot", divider="red")
@@ -242,20 +261,11 @@ if page == "Manage Ballots":
         link_to_ballot = st.text_input(
             "Link to Ballot", value=defaults["link_to_ballot"], key=f"link_{key_prefix}"
         )
-        added_date = st.date_input(
-            "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}"
-        )
-        is_pre_announcement = st.checkbox(
-            "Pre-Announcement?", value=defaults["is_pre_announcement"], key=f"pre_{key_prefix}"
+        is_post_announcement = st.checkbox(
+            "Post-Announcement?", value=post_default, key=f"post_{key_prefix}_{added_date}"
         )
         is_verified = st.checkbox(
             "Verified?", value=defaults["is_verified"], key=f"ver_{key_prefix}"
-        )
-        include_change_color = st.checkbox(
-            "Include Change Color?", value=defaults["include_change_color"], key=f"color_{key_prefix}"
-        )
-        include_in_change_total = st.checkbox(
-            "Include in Change Total?", value=defaults["include_in_change_total"], key=f"total_{key_prefix}"
         )
 
         add_ballot_submit = st.form_submit_button(
@@ -266,10 +276,7 @@ if page == "Manage Ballots":
         shared = {
             "year": int(selected_year),
             "voter_id": selected_voter_id,
-            "is_pre_announcement": bool(is_pre_announcement),
             "is_verified": bool(is_verified),
-            "include_change_color": bool(include_change_color),
-            "include_in_change_total": bool(include_in_change_total),
         }
 
         to_update, to_insert = [], []
@@ -287,12 +294,13 @@ if page == "Manage Ballots":
             # Create or update the ballot (one per voter per year), then link votes to it
             ballot_id = session.execute(
                 text("""
-                    INSERT INTO ballots (year, voter_id, is_anonymous, link_to_ballot, added_date)
-                    VALUES (:year, :voter_id, :is_anonymous, :link_to_ballot, :added_date)
+                    INSERT INTO ballots (year, voter_id, is_anonymous, link_to_ballot, added_date, is_post_announcement)
+                    VALUES (:year, :voter_id, :is_anonymous, :link_to_ballot, :added_date, :is_post_announcement)
                     ON CONFLICT (year, voter_id) DO UPDATE
                     SET is_anonymous = EXCLUDED.is_anonymous,
                         link_to_ballot = EXCLUDED.link_to_ballot,
-                        added_date = EXCLUDED.added_date
+                        added_date = EXCLUDED.added_date,
+                        is_post_announcement = EXCLUDED.is_post_announcement
                     RETURNING ballot_id
                 """),
                 {
@@ -301,6 +309,7 @@ if page == "Manage Ballots":
                     "is_anonymous": bool(is_anonymous),
                     "link_to_ballot": link_to_ballot.strip() or None,
                     "added_date": added_date,
+                    "is_post_announcement": bool(is_post_announcement),
                 },
             ).scalar_one()
             for row in to_update + to_insert:
@@ -312,10 +321,7 @@ if page == "Manage Ballots":
                         UPDATE votes
                         SET ballot_id = :ballot_id,
                             is_player_selected = :is_player_selected,
-                            is_pre_announcement = :is_pre_announcement,
-                            is_verified = :is_verified,
-                            include_change_color = :include_change_color,
-                            include_in_change_total = :include_in_change_total
+                            is_verified = :is_verified
                         WHERE voter_id = :voter_id
                         AND year = :year
                         AND player_id = :player_id
@@ -327,12 +333,10 @@ if page == "Manage Ballots":
                     text("""
                         INSERT INTO votes (
                             ballot_id, bbwaa_ballot_id, year, voter_id, player_id,
-                            is_player_selected, is_pre_announcement,
-                            is_verified, include_change_color, include_in_change_total
+                            is_player_selected, is_verified
                         ) VALUES (
                             :ballot_id, :bbwaa_ballot_id, :year, :voter_id, :player_id,
-                            :is_player_selected, :is_pre_announcement,
-                            :is_verified, :include_change_color, :include_in_change_total
+                            :is_player_selected, :is_verified
                         )
                     """),
                     to_insert,
@@ -645,6 +649,10 @@ elif page == "Manage BBWAA Ballots":
         year_info["bbwaa_ballots_link"].iloc[0]
         if not year_info.empty and pd.notna(year_info["bbwaa_ballots_link"].iloc[0]) else None
     )
+    cur_announce = (
+        pd.to_datetime(year_info["announcement_date"].iloc[0]).date()
+        if not year_info.empty and pd.notna(year_info["announcement_date"].iloc[0]) else None
+    )
 
     with st.form("bbwaa_form", enter_to_submit=False, border=True):
         st.subheader(f"{target_year} BBWAA Ballot", divider="red")
@@ -665,6 +673,9 @@ elif page == "Manage BBWAA Ballots":
         link_in = st.text_input(
             "BBWAA ballots link", value=cur_link or "", key=f"link_{kp}",
         )
+        announce_in = st.date_input(
+            "Announcement date", value=cur_announce, format="MM/DD/YYYY", key=f"announce_{kp}",
+        )
         bbwaa_submit = st.form_submit_button("Update Ballot" if year_exists else "Submit")
 
     if bbwaa_submit:
@@ -673,7 +684,10 @@ elif page == "Manage BBWAA Ballots":
         to_remove = sorted(current_ids - chosen)
         new_expected = _clean_int(expected_in)
         new_link = _clean_text(link_in)
-        year_changed = year_info.empty or (new_expected, new_link) != (cur_expected, cur_link)
+        new_announce = announce_in or None
+        year_changed = year_info.empty or (new_expected, new_link, new_announce) != (
+            cur_expected, cur_link, cur_announce
+        )
 
         if not chosen:
             st.error("Pick at least one player.")
@@ -726,13 +740,11 @@ elif page == "Manage BBWAA Ballots":
                             text("""
                                 INSERT INTO votes (
                                     ballot_id, bbwaa_ballot_id, year, voter_id, player_id,
-                                    is_player_selected, is_pre_announcement,
-                                    is_verified, include_change_color, include_in_change_total
+                                    is_player_selected, is_verified
                                 )
                                 SELECT DISTINCT ON (v.ballot_id)
                                     v.ballot_id, :bbwaa_ballot_id, v.year, v.voter_id, :player_id,
-                                    false, v.is_pre_announcement,
-                                    v.is_verified, v.include_change_color, v.include_in_change_total
+                                    false, v.is_verified
                                 FROM votes v
                                 WHERE v.year = :year
                                 AND NOT EXISTS (
@@ -754,13 +766,14 @@ elif page == "Manage BBWAA Ballots":
                     # Each ballot year has one ballot_year row; create it or update it
                     session.execute(
                         text("""
-                            INSERT INTO ballot_year (year, expected_voters, bbwaa_ballots_link)
-                            VALUES (:year, :expected, :link)
+                            INSERT INTO ballot_year (year, expected_voters, bbwaa_ballots_link, announcement_date)
+                            VALUES (:year, :expected, :link, :announce)
                             ON CONFLICT (year) DO UPDATE
                             SET expected_voters = EXCLUDED.expected_voters,
-                                bbwaa_ballots_link = EXCLUDED.bbwaa_ballots_link
+                                bbwaa_ballots_link = EXCLUDED.bbwaa_ballots_link,
+                                announcement_date = EXCLUDED.announcement_date
                         """),
-                        {"year": target_year, "expected": new_expected, "link": new_link},
+                        {"year": target_year, "expected": new_expected, "link": new_link, "announce": new_announce},
                     )
                     session.commit()
 
