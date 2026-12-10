@@ -163,10 +163,16 @@ if page == "Manage Ballots":
     )
 
     # --- Players on that year's BBWAA ballot ---
+    # Sorted by last name, then first name (accents ignored), filled across 3 columns
     year_ballot = (
         bbwaa_ballots[bbwaa_ballots['year'] == selected_year]
-        .merge(players[['player_id', 'player_name']], on='player_id', how='left')
-        .sort_values('player_name')
+        .merge(players[['player_id', 'player_name', 'player_last', 'player_first']],
+               on='player_id', how='left')
+        .sort_values(
+            ['player_last', 'player_first', 'player_name'],
+            key=lambda col: (col.fillna('').astype(str).str.normalize('NFKD')
+                             .str.encode('ascii', 'ignore').str.decode('ascii').str.lower()),
+        )
     )
 
     # --- Check for an existing ballot for this voter/year ---
