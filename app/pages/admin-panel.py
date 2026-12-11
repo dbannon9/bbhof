@@ -135,6 +135,11 @@ def _holdovers(prior_year, target_year):
     return keep, dropped
 
 
+def _grid_col(i, n, ncols=3):
+    """Column for item i of n so the grid fills down each column, left to right."""
+    return i // -(-n // ncols)
+
+
 #%% Manage Ballots (full width: add + edit in one)
 if page == "Manage Ballots":
     st.subheader("Add Ballot", divider="red")
@@ -246,7 +251,7 @@ if page == "Manage Ballots":
         selections = {}
         for i, row in enumerate(year_ballot.itertuples(index=False)):
             prior = existing_by_player.get(row.player_id)
-            with cols[i % 3]:
+            with cols[_grid_col(i, len(year_ballot))]:
                 selections[row.player_id] = st.checkbox(
                     row.player_name,
                     value=bool(prior["is_player_selected"]) if prior else False,
@@ -833,7 +838,7 @@ elif page == "Input Final Counts":
         votes_in = {}
         for i, row in enumerate(final_ballot.itertuples(index=False)):
             saved = _clean_int(row.total_votes) if pd.notna(row.total_votes) else None
-            with cols[i % 3]:
+            with cols[_grid_col(i, len(final_ballot))]:
                 votes_in[int(row.bbwaa_ballot_id)] = st.number_input(
                     row.player_name, value=saved, min_value=0, step=1, format="%d",
                     placeholder="Not set", key=f"votes_{kf}_{row.bbwaa_ballot_id}",
