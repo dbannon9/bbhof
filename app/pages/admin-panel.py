@@ -20,7 +20,7 @@ voters = fetch_table_data(table_name='voters')
 bbwaa_ballots = fetch_table_data(table_name='bbwaa_ballots')
 # One row per ballot year: expected number of ballots and the BBWAA's ballot link
 ballot_year = neon.query(
-    "SELECT year, expected_voters, bbwaa_ballots_link, announcement_date FROM ballot_year", ttl=0
+    "SELECT year, expected_voters, bbwaa_ballots_link, announcement_date, total_ballots FROM ballot_year", ttl=0
 )
 
 #%% Headers Display
@@ -29,7 +29,7 @@ st.title("Admin Panel")
 #%% Page Selector
 page = st.selectbox(
     "What would you like to do?",
-    options=["Manage Ballots", "Manage Voters", "Manage Players", "Manage BBWAA Ballots"],
+    options=["Manage Ballots", "Manage Voters", "Manage Players", "Manage BBWAA Ballots", "Input Final Counts"],
     key="admin_page",
 )
 
@@ -224,24 +224,17 @@ if page == "Manage Ballots":
     # Keys include year + voter so defaults refresh whenever either changes
     key_prefix = f"{selected_year}_{selected_voter_id}"
 
-    # Date Added sits outside the form so changing it updates the Post-Announcement default
-    added_date = st.date_input(
-        "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}"
-    )
     year_row = ballot_year[ballot_year["year"] == int(selected_year)]
     announcement_date = (
         pd.to_datetime(year_row["announcement_date"].iloc[0]).date()
         if not year_row.empty and pd.notna(year_row["announcement_date"].iloc[0]) else None
     )
-    if (
-        defaults["is_post_announcement"] is not None
-        and added_date == defaults["added_date"]
-    ):
-        # Existing ballot with its saved date: keep the saved flag
+    if defaults["is_post_announcement"] is not None:
+        # Existing ballot: keep the saved flag
         post_default = defaults["is_post_announcement"]
     else:
-        # Before the announcement date = pre; on or after = post
-        post_default = bool(announcement_date and added_date and added_date >= announcement_date)
+        # New ballot: post if today is on or after the announcement date
+        post_default = bool(announcement_date and date.today() >= announcement_date)
     if announcement_date:
         st.caption(f"{selected_year} results were announced {announcement_date:%m/%d/%Y}.")
     else:
@@ -267,8 +260,11 @@ if page == "Manage Ballots":
         link_to_ballot = st.text_input(
             "Link to Ballot", value=defaults["link_to_ballot"], key=f"link_{key_prefix}"
         )
+        added_date = st.date_input(
+            "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}"
+        )
         is_post_announcement = st.checkbox(
-            "Post-Announcement?", value=post_default, key=f"post_{key_prefix}_{added_date}"
+            "Post-Announcement?", value=post_default, key=f"post_{key_prefix}"
         )
         is_verified = st.checkbox(
             "Verified?", value=defaults["is_verified"], key=f"ver_{key_prefix}"
@@ -796,3 +792,75 @@ elif page == "Manage BBWAA Ballots":
                         f"{' and '.join(parts)}; {len(chosen)} players on the ballot.",
                         select_key="bbwaa_pick", select_value=target_year,
                     )
+
+
+#%% Input Final Counts (official BBWAA results: total ballots + votes per player)
+elif page == "Input Final Counts":
+    st.subheader("Input Final Counts", divider="red")
+    _show_flash("final")
+
+    final_years = sorted((int(y) for y in bbwaa_ballots["year"].unique()), reverse=True)
+    _apply_pending_selection("final_pick")
+    final_year = st.selectbox("Year", options=final_years, index=0, key="final_pick")
+
+    # Players on that year's BBWAA ballot, sorted like Manage Ballots
+    final_ballot = (
+        bbwaa_ballots[bbwaa_ballots["year"] == final_year]
+        .merge(players[["player_id", "player_name", "player_last", "player_first"]],
+               on="player_id", how="left")
+        .sort_values(
+            ["player_last", "player_first", "player_name"],
+            key=lambda col: (col.fillna("").astype(str).str.normalize("NFKD")
+                             .str.encode("ascii", "ignore").str.decode("ascii").str.lower()),
+        )
+    )
+
+    final_info = ballot_year[ballot_year["year"] == final_year]
+    cur_total = (
+        _clean_int(final_info["total_ballots"].iloc[0])
+        if not final_info.empty and pd.notna(final_info["total_ballots"].iloc[0]) else None
+    )
+    kf = f"final_{final_year}_{_rev('final')}"
+
+    with st.form("final_form", enter_to_submit=False, border=True):
+        st.subheader(f"{final_year} Final Counts", divider="red")
+        total_in = st.number_input(
+            "Total Ballots", value=cur_total, min_value=0, step=1, format="%d",
+            placeholder="Not set", key=f"total_{kf}",
+        )
+        st.subheader("Votes per Player", divider="red")
+        cols = st.columns(3)
+        votes_in = {}
+        for i, row in enumerate(final_ballot.itertuples(index=False)):
+            saved = _clean_int(row.total_votes) if pd.notna(row.total_votes) else None
+            with cols[i % 3]:
+                votes_in[int(row.bbwaa_ballot_id)] = st.number_input(
+                    row.player_name, value=saved, min_value=0, step=1, format="%d",
+                    placeholder="Not set", key=f"votes_{kf}_{row.bbwaa_ballot_id}",
+                )
+        final_submit = st.form_submit_button("Save Final Counts")
+
+    if final_submit:
+        new_total = _clean_int(total_in)
+        with neon.session as session:
+            session.execute(
+                text("""
+                    INSERT INTO ballot_year (year, total_ballots)
+                    VALUES (:year, :total)
+                    ON CONFLICT (year) DO UPDATE SET total_ballots = EXCLUDED.total_ballots
+                """),
+                {"year": final_year, "total": new_total},
+            )
+            for bbwaa_id, v in votes_in.items():
+                session.execute(
+                    text("UPDATE bbwaa_ballots SET total_votes = :v WHERE bbwaa_ballot_id = :id"),
+                    {"v": _clean_int(v), "id": bbwaa_id},
+                )
+            session.commit()
+        filled = sum(v is not None for v in votes_in.values())
+        _saved(
+            "final",
+            f"{final_year} final counts saved: {filled} of {len(votes_in)} players have vote totals"
+            + (f", {new_total} total ballots." if new_total is not None else ", total ballots not set."),
+            select_key="final_pick", select_value=final_year,
+        )
