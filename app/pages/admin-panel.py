@@ -224,24 +224,21 @@ if page == "Manage Ballots":
     # Keys include year + voter so defaults refresh whenever either changes
     key_prefix = f"{selected_year}_{selected_voter_id}"
 
-    # Date Added sits outside the form so changing it updates the Post-Announcement default
-    added_date = st.date_input(
-        "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}"
-    )
     year_row = ballot_year[ballot_year["year"] == int(selected_year)]
     announcement_date = (
         pd.to_datetime(year_row["announcement_date"].iloc[0]).date()
         if not year_row.empty and pd.notna(year_row["announcement_date"].iloc[0]) else None
     )
-    if (
-        defaults["is_post_announcement"] is not None
-        and added_date == defaults["added_date"]
-    ):
-        # Existing ballot with its saved date: keep the saved flag
+
+    def _post_from_date(d):
+        # Before the announcement date = pre; on or after = post
+        return bool(announcement_date and d and d >= announcement_date)
+
+    if defaults["is_post_announcement"] is not None:
+        # Existing ballot: keep the saved flag
         post_default = defaults["is_post_announcement"]
     else:
-        # Before the announcement date = pre; on or after = post
-        post_default = bool(announcement_date and added_date and added_date >= announcement_date)
+        post_default = _post_from_date(defaults["added_date"])
     if announcement_date:
         st.caption(f"{selected_year} results were announced {announcement_date:%m/%d/%Y}.")
     else:
@@ -267,8 +264,12 @@ if page == "Manage Ballots":
         link_to_ballot = st.text_input(
             "Link to Ballot", value=defaults["link_to_ballot"], key=f"link_{key_prefix}"
         )
+        added_date = st.date_input(
+            "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}"
+        )
         is_post_announcement = st.checkbox(
-            "Post-Announcement?", value=post_default, key=f"post_{key_prefix}_{added_date}"
+            "Post-Announcement?", value=post_default, key=f"post_{key_prefix}",
+            help="If you change Date Added and leave this box as is, it is set from the new date on submit.",
         )
         is_verified = st.checkbox(
             "Verified?", value=defaults["is_verified"], key=f"ver_{key_prefix}"
@@ -279,6 +280,11 @@ if page == "Manage Ballots":
         )
 
     if add_ballot_submit:
+        # Widgets inside a form don't rerun on change, so if Date Added was edited but the
+        # Post-Announcement box was left untouched, set the flag from the new date
+        if added_date != defaults["added_date"] and bool(is_post_announcement) == post_default:
+            is_post_announcement = _post_from_date(added_date)
+
         shared = {
             "year": int(selected_year),
             "voter_id": selected_voter_id,
