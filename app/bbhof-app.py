@@ -361,25 +361,26 @@ if page == "Manage Ballots":
                 )
 
         st.subheader("Ballot Settings", divider="red")
-        # Two columns: inputs on the left, yes/no flags on the right
-        left, right = st.columns([2, 1])
-        with left:
+        # Three columns, each an input with its yes/no flag underneath
+        c1, c2, c3 = st.columns(3)
+        with c1:
             ballot_number = st.number_input(
                 "Ballot Number", value=defaults["ballot_number"], min_value=1, step=1, format="%d",
                 placeholder="Not set", key=f"num_{key_prefix}",
             )
-            link_to_ballot = st.text_input(
-                "Link to Ballot", value=defaults["link_to_ballot"], key=f"link_{key_prefix}"
-            )
-            added_date = st.date_input(
-                "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}"
-            )
-        with right:
             is_anonymous = st.checkbox(
                 "Anonymous?", value=defaults["is_anonymous"], key=f"anon_{key_prefix}"
             )
+        with c2:
+            link_to_ballot = st.text_input(
+                "Link to Ballot", value=defaults["link_to_ballot"], key=f"link_{key_prefix}"
+            )
             is_post_announcement = st.checkbox(
                 "Post-Announcement?", value=post_default, key=f"post_{key_prefix}"
+            )
+        with c3:
+            added_date = st.date_input(
+                "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}"
             )
             is_verified = st.checkbox(
                 "Verified?", value=defaults["is_verified"], key=f"ver_{key_prefix}"
