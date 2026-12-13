@@ -361,25 +361,29 @@ if page == "Manage Ballots":
                 )
 
         st.subheader("Ballot Settings", divider="red")
-        ballot_number = st.number_input(
-            "Ballot Number", value=defaults["ballot_number"], min_value=1, step=1, format="%d",
-            placeholder="Not set", key=f"num_{key_prefix}",
-        )
-        is_anonymous = st.checkbox(
-            "Anonymous?", value=defaults["is_anonymous"], key=f"anon_{key_prefix}"
-        )
-        link_to_ballot = st.text_input(
-            "Link to Ballot", value=defaults["link_to_ballot"], key=f"link_{key_prefix}"
-        )
-        added_date = st.date_input(
-            "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}"
-        )
-        is_post_announcement = st.checkbox(
-            "Post-Announcement?", value=post_default, key=f"post_{key_prefix}"
-        )
-        is_verified = st.checkbox(
-            "Verified?", value=defaults["is_verified"], key=f"ver_{key_prefix}"
-        )
+        # Two columns: inputs on the left, yes/no flags on the right
+        left, right = st.columns([2, 1])
+        with left:
+            ballot_number = st.number_input(
+                "Ballot Number", value=defaults["ballot_number"], min_value=1, step=1, format="%d",
+                placeholder="Not set", key=f"num_{key_prefix}",
+            )
+            link_to_ballot = st.text_input(
+                "Link to Ballot", value=defaults["link_to_ballot"], key=f"link_{key_prefix}"
+            )
+            added_date = st.date_input(
+                "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}"
+            )
+        with right:
+            is_anonymous = st.checkbox(
+                "Anonymous?", value=defaults["is_anonymous"], key=f"anon_{key_prefix}"
+            )
+            is_post_announcement = st.checkbox(
+                "Post-Announcement?", value=post_default, key=f"post_{key_prefix}"
+            )
+            is_verified = st.checkbox(
+                "Verified?", value=defaults["is_verified"], key=f"ver_{key_prefix}"
+            )
 
         add_ballot_submit = st.form_submit_button(
             label="Update Ballot" if ballot_exists else "Submit"
