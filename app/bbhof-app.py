@@ -1,22 +1,26 @@
 #%% Imports & connections
+import re
 import streamlit as st
 import pandas as pd
 from datetime import datetime, date
 from sqlalchemy import text
 
 st.set_page_config(page_title="Baseball Hall of Fame Tracker", layout="centered")
-neon = st.connection("neon", type="sql")
+# No result caching: the app has only a few users and should always show the live data.
+# pool_pre_ping replaces connections Neon closed while the app sat idle.
+neon = st.connection("neon", type="sql", pool_pre_ping=True)
+
+
+def read_sql(sql, params=None):
+    """Run a SELECT straight against the database (no Streamlit cache) and return a DataFrame."""
+    with neon.engine.connect() as conn:
+        return pd.read_sql(text(sql), conn, params=params)
 
 
 def fetch_table_data(table_name):
-    data = neon.query(f"SELECT * FROM {table_name}", ttl=0)
-    # neon v2 client: actual rows are in response.data
-    if data.empty:
+    df = read_sql(f"SELECT * FROM {table_name}")
+    if df.empty:
         st.warning(f"No data returned from table '{table_name}'.")
-        return pd.DataFrame()
-
-    # Normalize into DataFrame
-    df = pd.DataFrame(data)
     return df
 
 
@@ -49,8 +53,8 @@ players = fetch_table_data(table_name='players')
 voters = fetch_table_data(table_name='voters')
 bbwaa_ballots = fetch_table_data(table_name='bbwaa_ballots')
 # One row per ballot year: expected number of ballots and the BBWAA's ballot link
-ballot_year = neon.query(
-    "SELECT year, expected_voters, bbwaa_ballots_link, announcement_date, total_ballots FROM ballot_year", ttl=0
+ballot_year = read_sql(
+    "SELECT year, expected_voters, bbwaa_ballots_link, announcement_date, total_ballots FROM ballot_year"
 )
 
 #%% Headers Display
@@ -127,12 +131,18 @@ def _max_years(target_year, first_year):
 def _holdovers(prior_year, target_year):
     """Players from prior_year's ballot who stay on target_year's ballot, plus (name, reason) for those who don't.
 
-    Vote share matches the public tracker table: selected / ballots that list the player.
+    Vote share uses the official BBWAA totals (bbwaa_ballots.total_votes / ballot_year.total_ballots).
+    If the official numbers aren't in yet, it falls back to the public ballots
+    (selected / ballots listing the player, same as the tracker table).
     """
     with neon.session as session:
+        total_ballots = session.execute(
+            text("SELECT total_ballots FROM ballot_year WHERE year = :prior"),
+            {"prior": prior_year},
+        ).scalar()
         rows = session.execute(
             text("""
-                SELECT b.player_id, p.player_name, p.first_year_on_ballot,
+                SELECT b.player_id, p.player_name, p.first_year_on_ballot, b.total_votes,
                        (SELECT count(DISTINCT z.year) FROM bbwaa_ballots z
                         WHERE z.player_id = b.player_id AND z.year < :target) AS prior_appearances,
                        count(v.vote_id) FILTER (WHERE v.is_player_selected) AS selected,
@@ -141,7 +151,7 @@ def _holdovers(prior_year, target_year):
                 JOIN players p USING (player_id)
                 LEFT JOIN votes v ON v.player_id = b.player_id AND v.year = b.year
                 WHERE b.year = :prior
-                GROUP BY b.player_id, p.player_name, p.first_year_on_ballot
+                GROUP BY b.player_id, p.player_name, p.first_year_on_ballot, b.total_votes
                 ORDER BY p.player_name
             """),
             {"prior": prior_year, "target": target_year},
@@ -152,17 +162,72 @@ def _holdovers(prior_year, target_year):
         first_year = int(r["first_year_on_ballot"]) if r["first_year_on_ballot"] is not None else None
         years_on = (target_year - first_year + 1) if first_year else (int(r["prior_appearances"]) + 1)
         limit = _max_years(target_year, first_year)
-        pct = 100.0 * r["selected"] / r["on_ballot"] if r["on_ballot"] else None
 
+        if total_ballots and r["total_votes"] is not None:
+            pct = 100.0 * r["total_votes"] / total_ballots
+            share = f"{pct:.1f}% of all ballots in {prior_year}"
+        elif r["on_ballot"]:
+            pct = 100.0 * r["selected"] / r["on_ballot"]
+            share = f"{pct:.1f}% of public ballots in {prior_year} (no official total yet)"
+        else:
+            pct, share = None, f"no votes recorded in {prior_year}"
+
+        # Every line reads the same way: why they're off, then their share of the vote
         if pct is not None and pct >= ELECTION_PCT:
-            dropped.append((r["player_name"], f"elected ({pct:.1f}% of public ballots in {prior_year})"))
+            dropped.append((r["player_name"], f"elected ({share})"))
         elif pct is not None and pct < MIN_PCT_TO_STAY:
-            dropped.append((r["player_name"], f"under {MIN_PCT_TO_STAY:g}% ({pct:.1f}% of public ballots in {prior_year})"))
+            dropped.append((r["player_name"], f"under {MIN_PCT_TO_STAY:g}% ({share})"))
         elif years_on > limit:
-            dropped.append((r["player_name"], f"would be year {years_on}, past the {limit}-year limit"))
+            dropped.append((r["player_name"], f"past the {limit}-year limit, would be year {years_on} ({share})"))
         else:
             keep.add(int(r["player_id"]))
     return keep, dropped
+
+
+# Player site links. The players table stores only the ID; the form takes a pasted link
+# (or a bare ID) and pulls the ID out of it.
+PLAYER_LINKS = {
+    "bref_id": {
+        "label": "Baseball-Reference link",
+        "url": lambda pid: f"https://www.baseball-reference.com/players/{pid[0]}/{pid}.shtml",
+        "patterns": [r"baseball-reference\.com/players/[a-z]/([a-z0-9.'_-]+?)\.shtml"],
+        "bare": r"[a-z0-9.'_-]+\d\d",
+    },
+    "fangraphs_id": {
+        "label": "FanGraphs link",
+        "url": lambda pid: f"https://www.fangraphs.com/statss.aspx?playerid={pid}",
+        "patterns": [r"fangraphs\.com/.*[?&]playerid=([a-z0-9]+)",
+                     r"fangraphs\.com/players/[^/]+/([a-z0-9]+)"],
+        "bare": r"(?:sa)?\d+",
+    },
+    "mlb_id": {
+        "label": "MLB.com link",
+        "url": lambda pid: f"https://www.mlb.com/player/{pid}",
+        "patterns": [r"mlb\.com/(?:[a-z]+/)?player/(?:[a-z0-9-]*-)?(\d+)"],
+        "bare": r"\d+",
+    },
+}
+
+
+def _link_from_id(column, pid):
+    if pid is None or (isinstance(pid, float) and pd.isna(pid)) or str(pid).strip() == "":
+        return ""
+    return PLAYER_LINKS[column]["url"](str(pid).strip())
+
+
+def _id_from_link(column, value):
+    """Return (id, error). Blank input clears the ID."""
+    value = (value or "").strip()
+    if not value:
+        return None, None
+    spec = PLAYER_LINKS[column]
+    for pattern in spec["patterns"]:
+        m = re.search(pattern, value, re.IGNORECASE)
+        if m:
+            return m.group(1), None
+    if re.fullmatch(spec["bare"], value, re.IGNORECASE):
+        return value, None
+    return None, f"Couldn't read an ID from the {spec['label']}."
 
 
 def _grid_col(i, n, ncols=3):
@@ -186,10 +251,9 @@ if page == "Manage Ballots":
         index=0,
     )
 
-    # --- Voter: active voters only ---
-    active_voters = voters[voters['voter_status'] == 'Active']
-    voter_options = active_voters.set_index('voter_id')['voter_name'].to_dict()
-    voter_anon_default = active_voters.set_index('voter_id')['is_anonymous'].to_dict()
+    # --- Voter: every voter, active or not ---
+    voter_options = voters.set_index('voter_id')['voter_name'].to_dict()
+    voter_anon_default = voters.set_index('voter_id')['is_anonymous'].to_dict()
 
     selected_voter_id = st.selectbox(
         "Voter",
@@ -215,7 +279,8 @@ if page == "Manage Ballots":
         # One row per voter per year in ballots; one row per player in votes
         existing_ballot = session.execute(
             text("""
-                SELECT ballot_id, is_anonymous, link_to_ballot, added_date, is_post_announcement
+                SELECT ballot_id, is_anonymous, link_to_ballot, added_date, is_post_announcement,
+                       ballot_number, is_verified
                 FROM ballots
                 WHERE voter_id = :voter_id AND year = :year
             """),
@@ -223,14 +288,19 @@ if page == "Manage Ballots":
         ).mappings().first()
         existing_rows = session.execute(
             text("""
-                SELECT player_id, is_player_selected, is_verified
+                SELECT player_id, is_player_selected
                 FROM votes
                 WHERE voter_id = :voter_id AND year = :year
             """),
             {"voter_id": selected_voter_id, "year": int(selected_year)},
         ).mappings().all()
+        # New ballots default to the next number for the year
+        next_ballot_number = session.execute(
+            text("SELECT coalesce(max(ballot_number), 0) + 1 FROM ballots WHERE year = :year"),
+            {"year": int(selected_year)},
+        ).scalar_one()
 
-    ballot_exists = len(existing_rows) > 0
+    ballot_exists = existing_ballot is not None or len(existing_rows) > 0
     existing_by_player = {r["player_id"]: r for r in existing_rows}
 
     if ballot_exists:
@@ -238,14 +308,15 @@ if page == "Manage Ballots":
             f"{voter_options[selected_voter_id]} has already voted in {selected_year}. "
             "Submitting will update the existing ballot."
         )
-        first = existing_rows[0]
         defaults = {
             "is_anonymous": bool(existing_ballot["is_anonymous"]) if existing_ballot else False,
             "link_to_ballot": (existing_ballot["link_to_ballot"] or "") if existing_ballot else "",
             # Existing ballots show their saved date (blank if none was recorded)
             "added_date": existing_ballot["added_date"] if existing_ballot else date.today(),
             "is_post_announcement": bool(existing_ballot["is_post_announcement"]) if existing_ballot else None,
-            "is_verified": bool(first["is_verified"]),
+            "is_verified": bool(existing_ballot["is_verified"]) if existing_ballot else True,
+            # Existing ballots keep their saved number (blank if none was recorded)
+            "ballot_number": (existing_ballot["ballot_number"] if existing_ballot else None),
         }
     else:
         defaults = {
@@ -253,7 +324,8 @@ if page == "Manage Ballots":
             "link_to_ballot": "",
             "added_date": date.today(),
             "is_post_announcement": None,
-            "is_verified": False,
+            "is_verified": True,
+            "ballot_number": int(next_ballot_number),
         }
 
     # Keys include year + voter so defaults refresh whenever either changes
@@ -289,6 +361,10 @@ if page == "Manage Ballots":
                 )
 
         st.subheader("Ballot Settings", divider="red")
+        ballot_number = st.number_input(
+            "Ballot Number", value=defaults["ballot_number"], min_value=1, step=1, format="%d",
+            placeholder="Not set", key=f"num_{key_prefix}",
+        )
         is_anonymous = st.checkbox(
             "Anonymous?", value=defaults["is_anonymous"], key=f"anon_{key_prefix}"
         )
@@ -313,7 +389,6 @@ if page == "Manage Ballots":
         shared = {
             "year": int(selected_year),
             "voter_id": selected_voter_id,
-            "is_verified": bool(is_verified),
         }
 
         to_update, to_insert = [], []
@@ -331,10 +406,14 @@ if page == "Manage Ballots":
             # Create or update the ballot (one per voter per year), then link votes to it
             ballot_id = session.execute(
                 text("""
-                    INSERT INTO ballots (year, voter_id, is_anonymous, link_to_ballot, added_date, is_post_announcement)
-                    VALUES (:year, :voter_id, :is_anonymous, :link_to_ballot, :added_date, :is_post_announcement)
+                    INSERT INTO ballots (year, voter_id, is_anonymous, link_to_ballot, added_date,
+                                         is_post_announcement, ballot_number, is_verified)
+                    VALUES (:year, :voter_id, :is_anonymous, :link_to_ballot, :added_date,
+                            :is_post_announcement, :ballot_number, :is_verified)
                     ON CONFLICT (year, voter_id) DO UPDATE
                     SET is_anonymous = EXCLUDED.is_anonymous,
+                        is_verified = EXCLUDED.is_verified,
+                        ballot_number = EXCLUDED.ballot_number,
                         link_to_ballot = EXCLUDED.link_to_ballot,
                         added_date = EXCLUDED.added_date,
                         is_post_announcement = EXCLUDED.is_post_announcement
@@ -347,6 +426,8 @@ if page == "Manage Ballots":
                     "link_to_ballot": link_to_ballot.strip() or None,
                     "added_date": added_date,
                     "is_post_announcement": bool(is_post_announcement),
+                    "ballot_number": _clean_int(ballot_number),
+                    "is_verified": bool(is_verified),
                 },
             ).scalar_one()
             for row in to_update + to_insert:
@@ -357,8 +438,7 @@ if page == "Manage Ballots":
                     text("""
                         UPDATE votes
                         SET ballot_id = :ballot_id,
-                            is_player_selected = :is_player_selected,
-                            is_verified = :is_verified
+                            is_player_selected = :is_player_selected
                         WHERE voter_id = :voter_id
                         AND year = :year
                         AND player_id = :player_id
@@ -370,10 +450,10 @@ if page == "Manage Ballots":
                     text("""
                         INSERT INTO votes (
                             ballot_id, bbwaa_ballot_id, year, voter_id, player_id,
-                            is_player_selected, is_verified
+                            is_player_selected
                         ) VALUES (
                             :ballot_id, :bbwaa_ballot_id, :year, :voter_id, :player_id,
-                            :is_player_selected, :is_verified
+                            :is_player_selected
                         )
                     """),
                     to_insert,
@@ -386,10 +466,47 @@ if page == "Manage Ballots":
         )
         st.rerun()
 
+    # --- Delete this voter's ballot for the year (ballot row + all its votes) ---
+    if ballot_exists:
+        with st.expander("Delete this ballot"):
+            voter_name = voter_options[selected_voter_id]
+            st.write(
+                f"This removes {voter_name}'s {selected_year} ballot and all {len(existing_rows)} "
+                "of its vote rows. It can't be undone."
+            )
+            confirm_delete = st.checkbox(
+                f"Yes, delete {voter_name}'s {selected_year} ballot", key=f"del_ok_{key_prefix}"
+            )
+            if st.button("Delete Ballot", type="primary", disabled=not confirm_delete,
+                         key=f"del_{key_prefix}"):
+                with neon.session as session:
+                    params = {"voter_id": selected_voter_id, "year": int(selected_year)}
+                    # votes has no ON DELETE CASCADE, so remove the votes first, then the ballot
+                    n_votes = session.execute(
+                        text("""
+                            DELETE FROM votes
+                            WHERE (voter_id = :voter_id AND year = :year)
+                               OR ballot_id IN (SELECT ballot_id FROM ballots
+                                                WHERE voter_id = :voter_id AND year = :year)
+                        """),
+                        params,
+                    ).rowcount
+                    session.execute(
+                        text("DELETE FROM ballots WHERE voter_id = :voter_id AND year = :year"),
+                        params,
+                    )
+                    session.commit()
+                st.session_state["ballot_flash"] = (
+                    f"Deleted {voter_name}'s {selected_year} ballot ({n_votes} vote rows)."
+                )
+                st.rerun()
+
 #%% Manage Voters (add new or edit existing)
 elif page == "Manage Voters":
     st.subheader("Manage Voters", divider="red")
     _show_flash("voter")
+    if "voter_dup_warning" in st.session_state:
+        st.warning(st.session_state.pop("voter_dup_warning"))
 
     voters_sorted = voters.sort_values(["voter_last", "voter_first"], na_position="last")
     voter_labels = {
@@ -407,7 +524,8 @@ elif page == "Manage Voters":
     if is_new_voter:
         current = {
             "voter_first": "", "voter_middle": "", "voter_last": "", "voter_suffix": "",
-            "first_eligible": None,
+            # New voters default to the latest ballot year
+            "first_eligible": int(ballot_year["year"].max()) if not ballot_year.empty else None,
             "voter_status": "Active", "is_anonymous": False,
         }
     else:
@@ -442,7 +560,6 @@ elif page == "Manage Voters":
             "Anonymous by default?", value=bool(current["is_anonymous"]), key=f"anon_{kp}",
             help="Pre-fills the Anonymous box when loading this voter's ballots.",
         )
-        allow_dup_voter = st.checkbox("Allow a duplicate name", value=False, key=f"dup_{kp}")
 
         voter_submit = st.form_submit_button("Submit" if is_new_voter else "Update Voter")
 
@@ -463,14 +580,12 @@ elif page == "Manage Voters":
 
         if not record["voter_last"]:
             st.error("Last name is required.")
-        elif name_taken and not allow_dup_voter:
-            st.error(
-                f"A voter named {new_name} already exists. Pick them from the Voter list to edit, "
-                "or tick “Allow a duplicate name” if this really is a different person."
-                if is_new_voter else
-                f"Another voter is already named {new_name}. Tick “Allow a duplicate name” to save anyway."
-            )
         else:
+            if name_taken:
+                # Saved anyway; the warning shows after the page reloads
+                st.session_state["voter_dup_warning"] = (
+                    f"Heads up: another voter named {new_name} already exists."
+                )
             with neon.session as session:
                 if is_new_voter:
                     saved_id = session.execute(
@@ -507,6 +622,8 @@ elif page == "Manage Voters":
 elif page == "Manage Players":
     st.subheader("Manage Players", divider="red")
     _show_flash("player")
+    if "player_dup_warning" in st.session_state:
+        st.warning(st.session_state.pop("player_dup_warning"))
 
     players_sorted = players.sort_values(["player_last", "player_first"], na_position="last")
     player_labels = {
@@ -530,6 +647,7 @@ elif page == "Manage Players":
             "player_first": "", "player_middle": "", "player_last": "", "player_suffix": "",
             # New players default to the next ballot year
             "first_year_on_ballot": (int(bbwaa_ballots["year"].max()) + 1) if not bbwaa_ballots.empty else None,
+            "bref_id": None, "fangraphs_id": None, "mlb_id": None,
         }
     else:
         current = players.loc[players["player_id"] == picked_player].iloc[0].to_dict()
@@ -557,7 +675,14 @@ elif page == "Manage Players":
             min_value=1936, max_value=2100, step=1, format="%d", key=f"fyear_{kp}",
         )
 
-        allow_dup_player = st.checkbox("Allow a duplicate name", value=False, key=f"dup_{kp}")
+        link_inputs = {
+            col: st.text_input(
+                spec["label"], value=_link_from_id(col, current[col]), key=f"{col}_{kp}",
+                placeholder="Paste the player's page link",
+            )
+            for col, spec in PLAYER_LINKS.items()
+        }
+
 
         player_submit = st.form_submit_button("Submit" if is_new_player else "Update Player")
 
@@ -572,6 +697,11 @@ elif page == "Manage Players":
             "player_suffix": _clean_text(p_suffix),
             "first_year_on_ballot": _clean_int(p_first_year),
         }
+        link_errors = []
+        for col in PLAYER_LINKS:
+            record[col], err = _id_from_link(col, link_inputs[col])
+            if err:
+                link_errors.append(err)
         new_name = _full_name(record["player_first"], record["player_middle"], record["player_last"], record["player_suffix"])
         others = players if is_new_player else players[players["player_id"] != picked_player]
         name_changed = is_new_player or new_name.lower() != str(current["player_name"]).lower()
@@ -579,22 +709,22 @@ elif page == "Manage Players":
 
         if not record["player_last"]:
             st.error("Last name is required.")
-        elif name_taken and not allow_dup_player:
-            st.error(
-                f"A player named {new_name} already exists. Pick them from the Player list to edit, "
-                "or tick “Allow a duplicate name” if this really is a different player."
-                if is_new_player else
-                f"Another player is already named {new_name}. Tick “Allow a duplicate name” to save anyway."
-            )
+        elif link_errors:
+            st.error(" ".join(link_errors))
         else:
+            if name_taken:
+                # Saved anyway; the warning shows after the page reloads
+                st.session_state["player_dup_warning"] = (
+                    f"Heads up: another player named {new_name} already exists."
+                )
             with neon.session as session:
                 if is_new_player:
                     saved_id = session.execute(
                         text("""
                             INSERT INTO players (player_first, player_middle, player_last, player_suffix,
-                                                 first_year_on_ballot)
+                                                 first_year_on_ballot, bref_id, fangraphs_id, mlb_id)
                             VALUES (:player_first, :player_middle, :player_last, :player_suffix,
-                                    :first_year_on_ballot)
+                                    :first_year_on_ballot, :bref_id, :fangraphs_id, :mlb_id)
                             RETURNING player_id
                         """),
                         record,
@@ -605,7 +735,8 @@ elif page == "Manage Players":
                             UPDATE players
                             SET player_first = :player_first, player_middle = :player_middle,
                                 player_last = :player_last, player_suffix = :player_suffix,
-                                first_year_on_ballot = :first_year_on_ballot
+                                first_year_on_ballot = :first_year_on_ballot,
+                                bref_id = :bref_id, fangraphs_id = :fangraphs_id, mlb_id = :mlb_id
                             WHERE player_id = :player_id
                         """),
                         {**record, "player_id": int(picked_player)},
@@ -777,11 +908,11 @@ elif page == "Manage BBWAA Ballots":
                             text("""
                                 INSERT INTO votes (
                                     ballot_id, bbwaa_ballot_id, year, voter_id, player_id,
-                                    is_player_selected, is_verified
+                                    is_player_selected
                                 )
                                 SELECT DISTINCT ON (v.ballot_id)
                                     v.ballot_id, :bbwaa_ballot_id, v.year, v.voter_id, :player_id,
-                                    false, v.is_verified
+                                    false
                                 FROM votes v
                                 WHERE v.year = :year
                                 AND NOT EXISTS (
