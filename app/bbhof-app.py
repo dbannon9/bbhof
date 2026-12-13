@@ -280,7 +280,7 @@ if page == "Manage Ballots":
         existing_ballot = session.execute(
             text("""
                 SELECT ballot_id, is_anonymous, link_to_ballot, added_date, is_post_announcement,
-                       ballot_number
+                       ballot_number, is_verified
                 FROM ballots
                 WHERE voter_id = :voter_id AND year = :year
             """),
@@ -288,7 +288,7 @@ if page == "Manage Ballots":
         ).mappings().first()
         existing_rows = session.execute(
             text("""
-                SELECT player_id, is_player_selected, is_verified
+                SELECT player_id, is_player_selected
                 FROM votes
                 WHERE voter_id = :voter_id AND year = :year
             """),
@@ -308,14 +308,13 @@ if page == "Manage Ballots":
             f"{voter_options[selected_voter_id]} has already voted in {selected_year}. "
             "Submitting will update the existing ballot."
         )
-        first = existing_rows[0] if existing_rows else {"is_verified": True}
         defaults = {
             "is_anonymous": bool(existing_ballot["is_anonymous"]) if existing_ballot else False,
             "link_to_ballot": (existing_ballot["link_to_ballot"] or "") if existing_ballot else "",
             # Existing ballots show their saved date (blank if none was recorded)
             "added_date": existing_ballot["added_date"] if existing_ballot else date.today(),
             "is_post_announcement": bool(existing_ballot["is_post_announcement"]) if existing_ballot else None,
-            "is_verified": bool(first["is_verified"]),
+            "is_verified": bool(existing_ballot["is_verified"]) if existing_ballot else True,
             # Existing ballots keep their saved number (blank if none was recorded)
             "ballot_number": (existing_ballot["ballot_number"] if existing_ballot else None),
         }
@@ -390,7 +389,6 @@ if page == "Manage Ballots":
         shared = {
             "year": int(selected_year),
             "voter_id": selected_voter_id,
-            "is_verified": bool(is_verified),
         }
 
         to_update, to_insert = [], []
@@ -409,11 +407,12 @@ if page == "Manage Ballots":
             ballot_id = session.execute(
                 text("""
                     INSERT INTO ballots (year, voter_id, is_anonymous, link_to_ballot, added_date,
-                                         is_post_announcement, ballot_number)
+                                         is_post_announcement, ballot_number, is_verified)
                     VALUES (:year, :voter_id, :is_anonymous, :link_to_ballot, :added_date,
-                            :is_post_announcement, :ballot_number)
+                            :is_post_announcement, :ballot_number, :is_verified)
                     ON CONFLICT (year, voter_id) DO UPDATE
                     SET is_anonymous = EXCLUDED.is_anonymous,
+                        is_verified = EXCLUDED.is_verified,
                         ballot_number = EXCLUDED.ballot_number,
                         link_to_ballot = EXCLUDED.link_to_ballot,
                         added_date = EXCLUDED.added_date,
@@ -428,6 +427,7 @@ if page == "Manage Ballots":
                     "added_date": added_date,
                     "is_post_announcement": bool(is_post_announcement),
                     "ballot_number": _clean_int(ballot_number),
+                    "is_verified": bool(is_verified),
                 },
             ).scalar_one()
             for row in to_update + to_insert:
@@ -438,8 +438,7 @@ if page == "Manage Ballots":
                     text("""
                         UPDATE votes
                         SET ballot_id = :ballot_id,
-                            is_player_selected = :is_player_selected,
-                            is_verified = :is_verified
+                            is_player_selected = :is_player_selected
                         WHERE voter_id = :voter_id
                         AND year = :year
                         AND player_id = :player_id
@@ -451,10 +450,10 @@ if page == "Manage Ballots":
                     text("""
                         INSERT INTO votes (
                             ballot_id, bbwaa_ballot_id, year, voter_id, player_id,
-                            is_player_selected, is_verified
+                            is_player_selected
                         ) VALUES (
                             :ballot_id, :bbwaa_ballot_id, :year, :voter_id, :player_id,
-                            :is_player_selected, :is_verified
+                            :is_player_selected
                         )
                     """),
                     to_insert,
@@ -909,11 +908,11 @@ elif page == "Manage BBWAA Ballots":
                             text("""
                                 INSERT INTO votes (
                                     ballot_id, bbwaa_ballot_id, year, voter_id, player_id,
-                                    is_player_selected, is_verified
+                                    is_player_selected
                                 )
                                 SELECT DISTINCT ON (v.ballot_id)
                                     v.ballot_id, :bbwaa_ballot_id, v.year, v.voter_id, :player_id,
-                                    false, v.is_verified
+                                    false
                                 FROM votes v
                                 WHERE v.year = :year
                                 AND NOT EXISTS (
