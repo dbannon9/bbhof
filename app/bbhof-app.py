@@ -1,5 +1,10 @@
 #%% Imports & connections
+import json
 import re
+import urllib.error
+import time
+import urllib.request
+from zoneinfo import ZoneInfo
 import streamlit as st
 import pandas as pd
 from datetime import datetime, date
@@ -59,6 +64,96 @@ ballot_year = read_sql(
 
 #%% Headers Display
 st.title("Admin Panel")
+
+#%% Publish Site (sidebar): starts the bbhof-public "Build and deploy site" workflow
+DEPLOY_REPO = "dbannon9/bbhof-public"
+DEPLOY_WORKFLOW = "deploy.yml"
+GITHUB_API = f"https://api.github.com/repos/{DEPLOY_REPO}/actions/workflows/{DEPLOY_WORKFLOW}"
+
+
+def _github(method, url, token, body=None):
+    """Call the GitHub REST API; returns (status, parsed JSON or None)."""
+    req = urllib.request.Request(
+        url,
+        method=method,
+        data=json.dumps(body).encode() if body is not None else None,
+        headers={
+            "Accept": "application/vnd.github+json",
+            "Authorization": f"Bearer {token}",
+            "X-GitHub-Api-Version": "2022-11-28",
+            "User-Agent": "bbhof-admin",
+        },
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=15) as resp:
+            raw = resp.read()
+            return resp.status, (json.loads(raw) if raw else None)
+    except urllib.error.HTTPError as e:
+        raw = e.read()
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            return e.code, None
+
+
+def _latest_run(token):
+    status, data = _github("GET", f"{GITHUB_API}/runs?per_page=1", token)
+    if status != 200:
+        return None, f"Couldn't read the latest run (GitHub said {status})."
+    runs = (data or {}).get("workflow_runs") or []
+    return (runs[0] if runs else None), None
+
+
+@st.fragment
+def publish_panel():
+    st.subheader("Publish Site")
+    try:
+        token = st.secrets.get("GITHUB_DEPLOY_TOKEN")
+    except Exception:
+        token = None
+    if not token:
+        st.info("Add GITHUB_DEPLOY_TOKEN to the app's secrets to publish from here.")
+        return
+
+    c1, c2 = st.columns(2)
+    if c1.button("Publish site", type="primary", width="stretch"):
+        status, data = _github("POST", f"{GITHUB_API}/dispatches", token, {"ref": "main"})
+        if status in (200, 204):
+            time.sleep(3)  # give GitHub a moment to list the new run
+            st.session_state["publish_flash"] = "Publish started. It takes about 90 seconds."
+        else:
+            msg = (data or {}).get("message", "")
+            st.session_state["publish_flash"] = f"!Publish failed (GitHub said {status}{': ' + msg if msg else ''})."
+    c2.button("Refresh status", width="stretch")  # any click reruns just this panel
+
+    flash = st.session_state.pop("publish_flash", None)
+    if flash:
+        (st.error(flash[1:]) if flash.startswith("!") else st.success(flash))
+
+    run, err = _latest_run(token)
+    if err:
+        st.warning(err)
+        return
+    if run is None:
+        st.caption("No runs yet.")
+        return
+    if run["status"] != "completed":
+        label = {"queued": "Queued", "in_progress": "Running"}.get(run["status"], run["status"].replace("_", " ").title())
+        icon = ":material/hourglass_top:"
+    elif run["conclusion"] == "success":
+        label, icon = "Done", ":material/check_circle:"
+    else:
+        label, icon = f"Failed ({run['conclusion']})", ":material/error:"
+    started = datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")).astimezone(ZoneInfo("America/New_York"))
+    trigger = {"workflow_dispatch": "Publish button / Run workflow", "push": "merge to main",
+               "schedule": "schedule"}.get(run["event"], run["event"])
+    st.markdown(f"{icon} **Latest run: {label}**  \n"
+                f"Started {started:%b %d}, {started.hour % 12 or 12}:{started:%M %p} ET by {trigger}  \n"
+                f"[Open on GitHub]({run['html_url']})")
+
+
+with st.sidebar:
+    publish_panel()
 
 #%% Page Selector
 page = st.selectbox(
