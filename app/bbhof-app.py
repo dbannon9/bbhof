@@ -373,15 +373,15 @@ if page == "Manage Ballots":
                 "Anonymous?", value=defaults["is_anonymous"], key=f"anon_{key_prefix}"
             )
         with c2:
-            link_to_ballot = st.text_input(
-                "Link to Ballot", value=defaults["link_to_ballot"], key=f"link_{key_prefix}"
+            added_date = st.date_input(
+                "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}"
             )
             is_post_announcement = st.checkbox(
                 "Post-Announcement?", value=post_default, key=f"post_{key_prefix}"
             )
         with c3:
-            added_date = st.date_input(
-                "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}"
+            link_to_ballot = st.text_input(
+                "Link to Ballot", value=defaults["link_to_ballot"], key=f"link_{key_prefix}"
             )
             is_verified = st.checkbox(
                 "Verified?", value=defaults["is_verified"], key=f"ver_{key_prefix}"
