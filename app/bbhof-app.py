@@ -107,12 +107,13 @@ def _latest_run(token):
 @st.fragment
 def publish_panel():
     st.subheader("Publish Site")
+    # Secrets: [github] section with deploy_token (top-level GITHUB_DEPLOY_TOKEN also works)
     try:
-        token = st.secrets.get("GITHUB_DEPLOY_TOKEN")
+        token = st.secrets.get("github", {}).get("deploy_token") or st.secrets.get("GITHUB_DEPLOY_TOKEN")
     except Exception:
         token = None
     if not token:
-        st.info("Add GITHUB_DEPLOY_TOKEN to the app's secrets to publish from here.")
+        st.info('Add a [github] section with deploy_token = "github_pat_..." to the app\'s secrets to publish from here.')
         return
 
     c1, c2 = st.columns(2)
