@@ -63,7 +63,8 @@ st.title("Admin Panel")
 #%% Page Selector
 page = st.selectbox(
     "What would you like to do?",
-    options=["Manage Ballots", "Manage Voters", "Manage Players", "Manage BBWAA Ballots", "Input Final Counts"],
+    options=["Manage Ballots", "Manage Voters", "Manage Players", "Manage BBWAA Ballots", "Input Final Counts",
+             "Manual Overwrites"],
     key="admin_page",
 )
 
@@ -1035,3 +1036,152 @@ elif page == "Input Final Counts":
             + (f", {new_total} total ballots." if new_total is not None else ", total ballots not set."),
             select_key="final_pick", select_value=final_year,
         )
+
+
+#%% Manual Overwrites (votes.force_change: count a vote as gained/lost by hand)
+elif page == "Manual Overwrites":
+    st.subheader("Manual Overwrites", divider="red")
+    st.caption(
+        "Turn a vote's override on to count it as a change on the public site: a ticked vote "
+        "counts as Gained, an unticked one as Lost. It only counts where the normal rule can't "
+        "compare to last year (this ballot or last year's is anonymous, or there's no "
+        "last-year vote for that player), so a vote is never counted twice."
+    )
+    _show_flash("force")
+
+    force_years = sorted((int(y) for y in bbwaa_ballots["year"].unique()), reverse=True)
+    _apply_pending_selection("force_year")
+    force_year = st.selectbox("Year", options=force_years, index=0, key="force_year")
+
+    # Voters with a ballot that year, sorted by last name
+    year_ballots = read_sql(
+        """
+        SELECT b.ballot_id, b.voter_id, b.is_anonymous, v.voter_name, v.voter_last, v.voter_first
+        FROM ballots b JOIN voters v ON v.voter_id = b.voter_id
+        WHERE b.year = :year
+        """,
+        {"year": force_year},
+    ).sort_values(
+        ["voter_last", "voter_first", "voter_name"],
+        key=lambda col: (col.fillna("").astype(str).str.normalize("NFKD")
+                         .str.encode("ascii", "ignore").str.decode("ascii").str.lower()),
+    )
+    if year_ballots.empty:
+        st.info(f"No ballots entered for {force_year}.")
+        st.stop()
+
+    ballot_by_id = {int(r.ballot_id): r for r in year_ballots.itertuples(index=False)}
+    _apply_pending_selection("force_ballot")
+    if st.session_state.get("force_ballot") not in ballot_by_id:
+        st.session_state.pop("force_ballot", None)
+    force_ballot_id = st.selectbox(
+        "Voter",
+        options=list(ballot_by_id),
+        format_func=lambda bid: ballot_by_id[bid].voter_name
+        + (" (anonymous)" if bool(ballot_by_id[bid].is_anonymous) else ""),
+        key="force_ballot",
+    )
+    fb = ballot_by_id[force_ballot_id]
+
+    # This ballot's votes, plus the same voter's vote for each player last year
+    ballot_votes = read_sql(
+        """
+        SELECT v.vote_id, v.player_id, v.is_player_selected, v.force_change,
+               p.player_name, p.player_last, p.player_first, p.first_year_on_ballot,
+               pv.is_player_selected AS prev_selected
+        FROM votes v
+        JOIN players p ON p.player_id = v.player_id
+        LEFT JOIN votes pv ON pv.voter_id = v.voter_id AND pv.player_id = v.player_id
+                          AND pv.year = v.year - 1
+        WHERE v.ballot_id = :ballot_id
+        """,
+        {"ballot_id": force_ballot_id},
+    ).drop_duplicates("vote_id").sort_values(
+        ["player_last", "player_first", "player_name"],
+        key=lambda col: (col.fillna("").astype(str).str.normalize("NFKD")
+                         .str.encode("ascii", "ignore").str.decode("ascii").str.lower()),
+    )
+    prev_ballot = read_sql(
+        "SELECT is_anonymous FROM ballots WHERE voter_id = :vid AND year = :year",
+        {"vid": int(fb.voter_id), "year": force_year - 1},
+    )
+    this_anon = bool(fb.is_anonymous)
+    prev_anon = not prev_ballot.empty and bool(prev_ballot["is_anonymous"].fillna(False).any())
+    if prev_ballot.empty:
+        last_year_note = f"no {force_year - 1} ballot"
+    else:
+        last_year_note = f"{force_year - 1} ballot is {'anonymous' if prev_anon else 'named'}"
+    st.info(
+        f"This ballot is {'anonymous' if this_anon else 'named'}; {last_year_note}. "
+        f"{int(ballot_votes['is_player_selected'].fillna(False).sum())} players selected."
+    )
+
+    def _normal_rule_applies(r):
+        """Same test as the site: both ballots named, a vote last year, not a first-year player."""
+        first_year = r.first_year_on_ballot
+        is_new = pd.notna(first_year) and int(first_year) == force_year
+        return (not this_anon and not prev_anon and pd.notna(r.prev_selected) and not is_new)
+
+    kf = f"force_{force_ballot_id}_{_rev('force')}"
+    with st.form("force_form", enter_to_submit=False, border=True):
+        st.subheader(f"{fb.voter_name}, {force_year}", divider="red")
+        cols = st.columns(3)
+        toggles = {}
+        for i, r in enumerate(ballot_votes.itertuples(index=False)):
+            sel = bool(r.is_player_selected) if pd.notna(r.is_player_selected) else False
+            normal = _normal_rule_applies(r)
+            label = f"{'✅' if sel else '⬜'} {r.player_name}"
+            with cols[_grid_col(i, len(ballot_votes))]:
+                toggles[int(r.vote_id)] = st.toggle(
+                    label,
+                    value=bool(r.force_change),
+                    key=f"{kf}_{r.vote_id}",
+                    # Already counted by the normal rule, so an override wouldn't do anything
+                    disabled=normal and not bool(r.force_change),
+                    help=("Already compared to last year's vote by the normal rule."
+                          if normal else
+                          f"On: counts as {'Gained' if sel else 'Lost'}."),
+                )
+        st.caption("✅ selected  ⬜ not selected. Greyed-out toggles are already counted by the normal rule.")
+        force_submit = st.form_submit_button("Save Overwrites")
+
+    if force_submit:
+        changed = {vid: on for vid, on in toggles.items()
+                   if on != bool(ballot_votes.set_index("vote_id").at[vid, "force_change"])}
+        if changed:
+            with neon.session as session:
+                for vid, on in changed.items():
+                    session.execute(
+                        text("UPDATE votes SET force_change = :on WHERE vote_id = :id"),
+                        {"on": on, "id": vid},
+                    )
+                session.commit()
+        n_on = sum(toggles.values())
+        st.session_state["force_year_next"] = force_year
+        _saved(
+            "force",
+            f"{fb.voter_name} {force_year}: {len(changed)} change(s) saved; "
+            f"{n_on} vote(s) now overridden on this ballot.",
+            select_key="force_ballot", select_value=force_ballot_id,
+        )
+
+    # Every override in the year, for a quick check
+    flagged = read_sql(
+        """
+        SELECT vo.voter_name AS "Voter", p.player_name AS "Player",
+               CASE WHEN v.is_player_selected THEN 'Gained' ELSE 'Lost' END AS "Counts as",
+               b.is_anonymous AS "Anonymous"
+        FROM votes v
+        JOIN voters vo ON vo.voter_id = v.voter_id
+        JOIN players p ON p.player_id = v.player_id
+        JOIN ballots b ON b.ballot_id = v.ballot_id
+        WHERE v.year = :year AND v.force_change
+        ORDER BY vo.voter_last, vo.voter_first, p.player_last, p.player_first
+        """,
+        {"year": force_year},
+    )
+    st.subheader(f"All {force_year} overrides ({len(flagged)})", divider="red")
+    if flagged.empty:
+        st.caption("None yet.")
+    else:
+        st.dataframe(flagged, hide_index=True, width="stretch")
