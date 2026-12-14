@@ -65,7 +65,7 @@ ballot_year = read_sql(
 #%% Headers Display
 st.title("Admin Panel")
 
-#%% Publish Site (sidebar): starts the bbhof-public "Build and deploy site" workflow
+#%% Publish Site page: starts the bbhof-public "Build and deploy site" workflow
 DEPLOY_REPO = "dbannon9/bbhof-public"
 DEPLOY_WORKFLOW = "deploy.yml"
 GITHUB_API = f"https://api.github.com/repos/{DEPLOY_REPO}/actions/workflows/{DEPLOY_WORKFLOW}"
@@ -106,7 +106,7 @@ def _latest_run(token):
 
 @st.fragment
 def publish_panel():
-    st.subheader("Publish Site")
+    st.subheader("Publish Site", divider="red")
     # Secrets: [github] section with deploy_token (top-level GITHUB_DEPLOY_TOKEN also works)
     try:
         token = st.secrets.get("github", {}).get("deploy_token") or st.secrets.get("GITHUB_DEPLOY_TOKEN")
@@ -153,14 +153,11 @@ def publish_panel():
                 f"[Open on GitHub]({run['html_url']})")
 
 
-with st.sidebar:
-    publish_panel()
-
 #%% Page Selector
 page = st.selectbox(
     "What would you like to do?",
     options=["Manage Ballots", "Manage Voters", "Manage Players", "Manage BBWAA Ballots", "Input Final Counts",
-             "Manual Overwrites"],
+             "Manual Overwrites", "Publish Site"],
     key="admin_page",
 )
 
@@ -1281,3 +1278,8 @@ elif page == "Manual Overwrites":
         st.caption("None yet.")
     else:
         st.dataframe(flagged, hide_index=True, width="stretch")
+
+
+#%% Publish Site
+elif page == "Publish Site":
+    publish_panel()
