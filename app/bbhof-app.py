@@ -374,7 +374,7 @@ if page == "Manage Ballots":
         existing_ballot = session.execute(
             text("""
                 SELECT ballot_id, is_anonymous, link_to_ballot, added_date, is_post_announcement,
-                       ballot_number, is_verified
+                       ballot_number, is_verified, is_private
                 FROM ballots
                 WHERE voter_id = :voter_id AND year = :year
             """),
@@ -441,129 +441,180 @@ if page == "Manage Ballots":
     else:
         st.caption(f"No announcement date set for {selected_year} (Manage BBWAA Ballots), so Post-Announcement defaults to off.")
 
-    with st.form("add_ballot", clear_on_submit=True, enter_to_submit=False, border=True):
-        st.subheader(f"{selected_year} BBWAA Ballot", divider="red")
-        cols = st.columns(3)
-        selections = {}
-        for i, row in enumerate(year_ballot.itertuples(index=False)):
-            prior = existing_by_player.get(row.player_id)
-            with cols[_grid_col(i, len(year_ballot))]:
-                selections[row.player_id] = st.checkbox(
-                    row.player_name,
-                    value=bool(prior["is_player_selected"]) if prior else False,
-                    key=f"sel_{key_prefix}_{row.player_id}",
-                )
-
-        st.subheader("Ballot Settings", divider="red")
-        # Three columns, each an input with its yes/no flag underneath
-        c1, c2, c3 = st.columns(3)
-        with c1:
-            ballot_number = st.number_input(
-                "Ballot Number", value=defaults["ballot_number"], min_value=1, step=1, format="%d",
-                placeholder="Not set", key=f"num_{key_prefix}",
-            )
-            is_anonymous = st.checkbox(
-                "Anonymous?", value=defaults["is_anonymous"], key=f"anon_{key_prefix}"
-            )
-        with c2:
-            added_date = st.date_input(
-                "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}"
-            )
-            is_post_announcement = st.checkbox(
-                "Post-Announcement?", value=post_default, key=f"post_{key_prefix}"
-            )
-        with c3:
-            link_to_ballot = st.text_input(
-                "Link to Ballot", value=defaults["link_to_ballot"], key=f"link_{key_prefix}"
-            )
-            is_verified = st.checkbox(
-                "Verified?", value=defaults["is_verified"], key=f"ver_{key_prefix}"
-            )
-
-        add_ballot_submit = st.form_submit_button(
-            label="Update Ballot" if ballot_exists else "Submit"
+    # Private ballot: the voter is on the BBWAA's released list but their votes aren't
+    # known. Only year, voter and date added are saved, and no vote rows.
+    is_private = st.checkbox(
+        "Private ballot? (voter is on the BBWAA list, votes unknown)",
+        value=bool(existing_ballot["is_private"]) if existing_ballot else False,
+        key=f"private_{key_prefix}",
+    )
+    n_saved_votes = len(existing_rows)
+    if is_private and n_saved_votes:
+        st.warning(
+            f"This ballot has {n_saved_votes} saved vote rows. Saving it as private deletes them."
         )
 
-    if add_ballot_submit:
-        shared = {
-            "year": int(selected_year),
-            "voter_id": selected_voter_id,
-        }
+    if is_private:
+        with st.form("private_ballot", clear_on_submit=True, enter_to_submit=False, border=True):
+            st.subheader(f"{selected_year} Private Ballot", divider="red")
+            private_added = st.date_input(
+                "Date Added", value=defaults["added_date"], format="MM/DD/YYYY",
+                key=f"padded_{key_prefix}",
+            )
+            private_submit = st.form_submit_button(
+                label="Update Ballot" if ballot_exists else "Submit"
+            )
+        if private_submit:
+            params = {"voter_id": selected_voter_id, "year": int(selected_year)}
+            with neon.session as session:
+                session.execute(
+                    text("""
+                        INSERT INTO ballots (year, voter_id, is_private, is_anonymous, is_verified,
+                                             added_date, is_post_announcement)
+                        VALUES (:year, :voter_id, true, false, false, :added_date, false)
+                        ON CONFLICT (year, voter_id) DO UPDATE
+                        SET is_private = true, is_anonymous = false, is_verified = false,
+                            link_to_ballot = NULL, ballot_number = NULL,
+                            is_post_announcement = false, added_date = EXCLUDED.added_date
+                    """),
+                    {**params, "added_date": private_added},
+                )
+                # A private ballot has no votes
+                session.execute(
+                    text("DELETE FROM votes WHERE voter_id = :voter_id AND year = :year"), params,
+                )
+                session.commit()
+            st.session_state["ballot_flash"] = (
+                f"Private ballot {'updated' if ballot_exists else 'added'} for "
+                f"{voter_options[selected_voter_id]} ({selected_year})."
+            )
+            st.rerun()
 
-        to_update, to_insert = [], []
-        for r in year_ballot.itertuples(index=False):
-            row = {
-                **shared,
-                "bbwaa_ballot_id": r.bbwaa_ballot_id,
-                "player_id": r.player_id,
-                "is_player_selected": bool(selections[r.player_id]),
+    else:
+        with st.form("add_ballot", clear_on_submit=True, enter_to_submit=False, border=True):
+            st.subheader(f"{selected_year} BBWAA Ballot", divider="red")
+            cols = st.columns(3)
+            selections = {}
+            for i, row in enumerate(year_ballot.itertuples(index=False)):
+                prior = existing_by_player.get(row.player_id)
+                with cols[_grid_col(i, len(year_ballot))]:
+                    selections[row.player_id] = st.checkbox(
+                        row.player_name,
+                        value=bool(prior["is_player_selected"]) if prior else False,
+                        key=f"sel_{key_prefix}_{row.player_id}",
+                    )
+
+            st.subheader("Ballot Settings", divider="red")
+            # Three columns, each an input with its yes/no flag underneath
+            c1, c2, c3 = st.columns(3)
+            with c1:
+                ballot_number = st.number_input(
+                    "Ballot Number", value=defaults["ballot_number"], min_value=1, step=1, format="%d",
+                    placeholder="Not set", key=f"num_{key_prefix}",
+                )
+                is_anonymous = st.checkbox(
+                    "Anonymous?", value=defaults["is_anonymous"], key=f"anon_{key_prefix}"
+                )
+            with c2:
+                added_date = st.date_input(
+                    "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}"
+                )
+                is_post_announcement = st.checkbox(
+                    "Post-Announcement?", value=post_default, key=f"post_{key_prefix}"
+                )
+            with c3:
+                link_to_ballot = st.text_input(
+                    "Link to Ballot", value=defaults["link_to_ballot"], key=f"link_{key_prefix}"
+                )
+                is_verified = st.checkbox(
+                    "Verified?", value=defaults["is_verified"], key=f"ver_{key_prefix}"
+                )
+
+            add_ballot_submit = st.form_submit_button(
+                label="Update Ballot" if ballot_exists else "Submit"
+            )
+
+        if add_ballot_submit:
+            shared = {
+                "year": int(selected_year),
+                "voter_id": selected_voter_id,
             }
-            # Players already on the saved ballot get updated; any new ones get inserted
-            (to_update if r.player_id in existing_by_player else to_insert).append(row)
 
-        with neon.session as session:
-            # Create or update the ballot (one per voter per year), then link votes to it
-            ballot_id = session.execute(
-                text("""
-                    INSERT INTO ballots (year, voter_id, is_anonymous, link_to_ballot, added_date,
-                                         is_post_announcement, ballot_number, is_verified)
-                    VALUES (:year, :voter_id, :is_anonymous, :link_to_ballot, :added_date,
-                            :is_post_announcement, :ballot_number, :is_verified)
-                    ON CONFLICT (year, voter_id) DO UPDATE
-                    SET is_anonymous = EXCLUDED.is_anonymous,
-                        is_verified = EXCLUDED.is_verified,
-                        ballot_number = EXCLUDED.ballot_number,
-                        link_to_ballot = EXCLUDED.link_to_ballot,
-                        added_date = EXCLUDED.added_date,
-                        is_post_announcement = EXCLUDED.is_post_announcement
-                    RETURNING ballot_id
-                """),
-                {
-                    "year": int(selected_year),
-                    "voter_id": selected_voter_id,
-                    "is_anonymous": bool(is_anonymous),
-                    "link_to_ballot": link_to_ballot.strip() or None,
-                    "added_date": added_date,
-                    "is_post_announcement": bool(is_post_announcement),
-                    "ballot_number": _clean_int(ballot_number),
-                    "is_verified": bool(is_verified),
-                },
-            ).scalar_one()
-            for row in to_update + to_insert:
-                row["ballot_id"] = ballot_id
+            to_update, to_insert = [], []
+            for r in year_ballot.itertuples(index=False):
+                row = {
+                    **shared,
+                    "bbwaa_ballot_id": r.bbwaa_ballot_id,
+                    "player_id": r.player_id,
+                    "is_player_selected": bool(selections[r.player_id]),
+                }
+                # Players already on the saved ballot get updated; any new ones get inserted
+                (to_update if r.player_id in existing_by_player else to_insert).append(row)
 
-            if to_update:
-                session.execute(
+            with neon.session as session:
+                # Create or update the ballot (one per voter per year), then link votes to it
+                ballot_id = session.execute(
                     text("""
-                        UPDATE votes
-                        SET ballot_id = :ballot_id,
-                            is_player_selected = :is_player_selected
-                        WHERE voter_id = :voter_id
-                        AND year = :year
-                        AND player_id = :player_id
+                        INSERT INTO ballots (year, voter_id, is_anonymous, link_to_ballot, added_date,
+                                             is_post_announcement, ballot_number, is_verified)
+                        VALUES (:year, :voter_id, :is_anonymous, :link_to_ballot, :added_date,
+                                :is_post_announcement, :ballot_number, :is_verified)
+                        ON CONFLICT (year, voter_id) DO UPDATE
+                        SET is_anonymous = EXCLUDED.is_anonymous,
+                            is_private = false,
+                            is_verified = EXCLUDED.is_verified,
+                            ballot_number = EXCLUDED.ballot_number,
+                            link_to_ballot = EXCLUDED.link_to_ballot,
+                            added_date = EXCLUDED.added_date,
+                            is_post_announcement = EXCLUDED.is_post_announcement
+                        RETURNING ballot_id
                     """),
-                    to_update,
-                )
-            if to_insert:
-                session.execute(
-                    text("""
-                        INSERT INTO votes (
-                            ballot_id, bbwaa_ballot_id, year, voter_id, player_id,
-                            is_player_selected
-                        ) VALUES (
-                            :ballot_id, :bbwaa_ballot_id, :year, :voter_id, :player_id,
-                            :is_player_selected
-                        )
-                    """),
-                    to_insert,
-                )
-            session.commit()
+                    {
+                        "year": int(selected_year),
+                        "voter_id": selected_voter_id,
+                        "is_anonymous": bool(is_anonymous),
+                        "link_to_ballot": link_to_ballot.strip() or None,
+                        "added_date": added_date,
+                        "is_post_announcement": bool(is_post_announcement),
+                        "ballot_number": _clean_int(ballot_number),
+                        "is_verified": bool(is_verified),
+                    },
+                ).scalar_one()
+                for row in to_update + to_insert:
+                    row["ballot_id"] = ballot_id
 
-        n_selected = sum(r["is_player_selected"] for r in to_update + to_insert)
-        st.session_state["ballot_flash"] = (
-            f"Ballot {'updated' if ballot_exists else 'added'} with {n_selected} players selected."
-        )
-        st.rerun()
+                if to_update:
+                    session.execute(
+                        text("""
+                            UPDATE votes
+                            SET ballot_id = :ballot_id,
+                                is_player_selected = :is_player_selected
+                            WHERE voter_id = :voter_id
+                            AND year = :year
+                            AND player_id = :player_id
+                        """),
+                        to_update,
+                    )
+                if to_insert:
+                    session.execute(
+                        text("""
+                            INSERT INTO votes (
+                                ballot_id, bbwaa_ballot_id, year, voter_id, player_id,
+                                is_player_selected
+                            ) VALUES (
+                                :ballot_id, :bbwaa_ballot_id, :year, :voter_id, :player_id,
+                                :is_player_selected
+                            )
+                        """),
+                        to_insert,
+                    )
+                session.commit()
+
+            n_selected = sum(r["is_player_selected"] for r in to_update + to_insert)
+            st.session_state["ballot_flash"] = (
+                f"Ballot {'updated' if ballot_exists else 'added'} with {n_selected} players selected."
+            )
+            st.rerun()
 
     # --- Delete this voter's ballot for the year (ballot row + all its votes) ---
     if ballot_exists:
@@ -1151,7 +1202,7 @@ elif page == "Manual Overwrites":
         """
         SELECT b.ballot_id, b.voter_id, b.is_anonymous, v.voter_name, v.voter_last, v.voter_first
         FROM ballots b JOIN voters v ON v.voter_id = b.voter_id
-        WHERE b.year = :year
+        WHERE b.year = :year AND NOT b.is_private
         """,
         {"year": force_year},
     ).sort_values(
