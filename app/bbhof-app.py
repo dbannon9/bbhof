@@ -436,9 +436,7 @@ if page == "Manage Ballots":
     else:
         # New ballot: post if today is on or after the announcement date
         post_default = bool(announcement_date and date.today() >= announcement_date)
-    if announcement_date:
-        st.caption(f"{selected_year} results were announced {announcement_date:%m/%d/%Y}.")
-    else:
+    if not announcement_date:
         st.caption(f"No announcement date set for {selected_year} (Manage BBWAA Ballots), so Post-Announcement defaults to off.")
 
     # Private ballot: the voter is on the BBWAA's released list but their votes aren't
