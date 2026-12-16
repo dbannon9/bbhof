@@ -1,4 +1,5 @@
 **/.env
-**/secrets.toml__pycache__/
+**/secrets.toml
+__pycache__/
 __pycache__/
 *.pyc
