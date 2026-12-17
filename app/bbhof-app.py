@@ -1144,6 +1144,54 @@ elif page == "Input Final Counts":
     )
     kf = f"final_{final_year}_{_rev('final')}"
 
+    # Blank ballots: BBWAA results say "including N blank ballots". A blank ballot is any
+    # public ballot that year with nothing selected, named or anonymous (private ballots
+    # don't count). Raising the total adds anonymous ballots with no voter for the
+    # difference, so a named blank voter is never counted twice. Kept outside the form
+    # so the warning updates as soon as a number is entered.
+    blank_rows = read_sql(
+        """
+        SELECT b.ballot_id, b.voter_id IS NULL AS no_voter
+        FROM ballots b
+        WHERE b.year = :year AND NOT b.is_private
+        AND NOT EXISTS (SELECT 1 FROM votes v WHERE v.ballot_id = b.ballot_id AND v.is_player_selected)
+        ORDER BY b.ballot_id DESC
+        """,
+        {"year": final_year},
+    )
+    cur_blank = len(blank_rows)
+    voterless_blank_ids = [int(x) for x in blank_rows.loc[blank_rows["no_voter"], "ballot_id"]]
+    min_blank = cur_blank - len(voterless_blank_ids)
+
+    bcol1, bcol2 = st.columns(2, vertical_alignment="bottom")
+    with bcol1:
+        blank_in = st.number_input(
+            "Total Blank Ballots", value=cur_blank, min_value=0, step=1, format="%d",
+            key=f"blank_{kf}",
+        )
+    with bcol2:
+        st.markdown(f"Current Blank Ballot Total: **{cur_blank}**")
+    blank_target = _clean_int(blank_in)
+    blank_diff = 0 if blank_target is None else blank_target - cur_blank
+    blank_ok = blank_target is None or blank_target >= min_blank
+    if not blank_ok:
+        st.error(
+            f"Only {len(voterless_blank_ids)} of the {cur_blank} blank ballots have no voter, so the "
+            f"total can't go below {min_blank}. Named blank ballots are never deleted here; "
+            "change those in Manage Ballots."
+        )
+    elif blank_diff > 0:
+        st.warning(
+            f"You are about to create {blank_diff} blank ballot{'s' if blank_diff != 1 else ''} "
+            "for unknown voters."
+        )
+    elif blank_diff < 0:
+        st.warning(
+            f"You are about to delete {-blank_diff} blank ballot{'s' if blank_diff != -1 else ''} "
+            "for unknown voters."
+        )
+    st.caption("Blank ballot changes are saved with Save Final Counts below.")
+
     with st.form("final_form", enter_to_submit=False, border=True):
         st.subheader(f"{final_year} Final Counts", divider="red")
         total_in = st.number_input(
@@ -1162,9 +1210,46 @@ elif page == "Input Final Counts":
                 )
         final_submit = st.form_submit_button("Save Final Counts")
 
-    if final_submit:
+    if final_submit and not blank_ok:
+        st.error("Nothing was saved. Fix the Total Blank Ballots number above first.")
+    elif final_submit:
         new_total = _clean_int(total_in)
+        # New blank ballots are dated to the year's announcement date (today if not set)
+        blank_date = (
+            pd.to_datetime(final_info["announcement_date"].iloc[0]).date()
+            if not final_info.empty and pd.notna(final_info["announcement_date"].iloc[0])
+            else today_et()
+        )
         with neon.session as session:
+            for _ in range(max(blank_diff, 0)):
+                # Anonymous, verified, post-announcement ballot with no voter, plus an
+                # unselected vote row for every player on that year's ballot
+                new_id = session.execute(
+                    text("""
+                        INSERT INTO ballots (year, voter_id, is_anonymous, is_verified,
+                                             is_post_announcement, added_date)
+                        VALUES (:year, NULL, true, true, true, :added_date)
+                        RETURNING ballot_id
+                    """),
+                    {"year": final_year, "added_date": blank_date},
+                ).scalar_one()
+                session.execute(
+                    text("""
+                        INSERT INTO votes (ballot_id, bbwaa_ballot_id, year, voter_id, player_id,
+                                           is_player_selected)
+                        SELECT :ballot_id, bbwaa_ballot_id, year, NULL, player_id, false
+                        FROM bbwaa_ballots WHERE year = :year
+                    """),
+                    {"ballot_id": new_id, "year": final_year},
+                )
+            if blank_diff < 0:
+                # Remove only voterless blank ballots, newest first
+                drop_ids = voterless_blank_ids[:-blank_diff]
+                session.execute(text("DELETE FROM votes WHERE ballot_id = ANY(:ids)"), {"ids": drop_ids})
+                session.execute(
+                    text("DELETE FROM ballots WHERE ballot_id = ANY(:ids) AND voter_id IS NULL"),
+                    {"ids": drop_ids},
+                )
             session.execute(
                 text("""
                     INSERT INTO ballot_year (year, total_ballots)
@@ -1183,7 +1268,9 @@ elif page == "Input Final Counts":
         _saved(
             "final",
             f"{final_year} final counts saved: {filled} of {len(votes_in)} players have vote totals"
-            + (f", {new_total} total ballots." if new_total is not None else ", total ballots not set."),
+            + (f", {new_total} total ballots" if new_total is not None else ", total ballots not set")
+            + (f", {blank_diff} blank ballots added." if blank_diff > 0
+               else f", {-blank_diff} blank ballots removed." if blank_diff < 0 else "."),
             select_key="final_pick", select_value=final_year,
         )
 
