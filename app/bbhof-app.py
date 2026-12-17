@@ -1284,8 +1284,8 @@ elif page == "Manual Overwrites":
     st.caption(
         "Turn a vote's override on to count it as a change on the public site: a ticked vote "
         "counts as Gained, an unticked one as Lost. It only counts where the normal rule can't "
-        "compare to last year (this ballot or last year's is anonymous, or there's no "
-        "last-year vote for that player), so a vote is never counted twice."
+        "compare to last year (this ballot or last year's is anonymous, last year's is private, "
+        "or there's no last-year vote for that player), so a vote is never counted twice."
     )
     _show_flash("force")
 
@@ -1342,25 +1342,33 @@ elif page == "Manual Overwrites":
                          .str.encode("ascii", "ignore").str.decode("ascii").str.lower()),
     )
     prev_ballot = read_sql(
-        "SELECT is_anonymous FROM ballots WHERE voter_id = :vid AND year = :year",
+        "SELECT is_anonymous, is_private FROM ballots WHERE voter_id = :vid AND year = :year",
         {"vid": int(fb.voter_id), "year": force_year - 1},
     )
     this_anon = bool(fb.is_anonymous)
     prev_anon = not prev_ballot.empty and bool(prev_ballot["is_anonymous"].fillna(False).any())
+    # Private ballots have no votes, so like anonymous they can't be compared to
+    prev_private = not prev_ballot.empty and bool(prev_ballot["is_private"].fillna(False).any())
     if prev_ballot.empty:
-        last_year_note = f"no {force_year - 1} ballot"
+        last_year_note = f"no {force_year - 1} ballot, so there's nothing to compare to"
+    elif prev_private:
+        last_year_note = (f"{force_year - 1} ballot is private (votes unknown), "
+                          "so there's nothing to compare to")
+    elif prev_anon:
+        last_year_note = f"{force_year - 1} ballot is anonymous"
     else:
-        last_year_note = f"{force_year - 1} ballot is {'anonymous' if prev_anon else 'named'}"
+        last_year_note = f"{force_year - 1} ballot is named"
     st.info(
         f"This ballot is {'anonymous' if this_anon else 'named'}; {last_year_note}. "
         f"{int(ballot_votes['is_player_selected'].fillna(False).sum())} players selected."
     )
 
     def _normal_rule_applies(r):
-        """Same test as the site: both ballots named, a vote last year, not a first-year player."""
+        """Same test as the site: both ballots named (not anonymous or private), a vote last year, not a first-year player."""
         first_year = r.first_year_on_ballot
         is_new = pd.notna(first_year) and int(first_year) == force_year
-        return (not this_anon and not prev_anon and pd.notna(r.prev_selected) and not is_new)
+        return (not this_anon and not prev_anon and not prev_private
+                and pd.notna(r.prev_selected) and not is_new)
 
     kf = f"force_{force_ballot_id}_{_rev('force')}"
     with st.form("force_form", enter_to_submit=False, border=True):
