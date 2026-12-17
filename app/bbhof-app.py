@@ -137,7 +137,10 @@ def publish_panel():
 
     flash = st.session_state.pop("publish_flash", None)
     if flash:
-        (st.error(flash[1:]) if flash.startswith("!") else st.success(flash))
+        if flash.startswith("!"):
+            st.error(flash[1:])
+        else:
+            st.success(flash)
 
     run, err = _latest_run(token)
     if err:
