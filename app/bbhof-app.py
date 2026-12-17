@@ -7,13 +7,21 @@ import urllib.request
 from zoneinfo import ZoneInfo
 import streamlit as st
 import pandas as pd
-from datetime import datetime, date
+from datetime import datetime
 from sqlalchemy import text
 
 st.set_page_config(page_title="Baseball Hall of Fame Tracker", layout="centered")
 # No result caching: the app has only a few users and should always show the live data.
 # pool_pre_ping replaces connections Neon closed while the app sat idle.
 neon = st.connection("neon", type="sql", pool_pre_ping=True)
+
+EASTERN = ZoneInfo("America/New_York")
+
+
+def today_et():
+    """Today's date in Eastern time. The Streamlit server runs in UTC, so date.today()
+    would roll over to tomorrow at 7-8pm Eastern."""
+    return datetime.now(EASTERN).date()
 
 
 def read_sql(sql, params=None):
@@ -145,7 +153,7 @@ def publish_panel():
         label, icon = "Done", ":material/check_circle:"
     else:
         label, icon = f"Failed ({run['conclusion']})", ":material/error:"
-    started = datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")).astimezone(ZoneInfo("America/New_York"))
+    started = datetime.fromisoformat(run["created_at"].replace("Z", "+00:00")).astimezone(EASTERN)
     trigger = {"workflow_dispatch": "Publish button / Run workflow", "push": "merge to main",
                "schedule": "schedule"}.get(run["event"], run["event"])
     st.markdown(f"{icon} **Latest run: {label}**  \n"
@@ -406,7 +414,7 @@ if page == "Manage Ballots":
             "is_anonymous": bool(existing_ballot["is_anonymous"]) if existing_ballot else False,
             "link_to_ballot": (existing_ballot["link_to_ballot"] or "") if existing_ballot else "",
             # Existing ballots show their saved date (blank if none was recorded)
-            "added_date": existing_ballot["added_date"] if existing_ballot else date.today(),
+            "added_date": existing_ballot["added_date"] if existing_ballot else today_et(),
             "is_post_announcement": bool(existing_ballot["is_post_announcement"]) if existing_ballot else None,
             "is_verified": bool(existing_ballot["is_verified"]) if existing_ballot else True,
             # Existing ballots keep their saved number (blank if none was recorded)
@@ -416,7 +424,7 @@ if page == "Manage Ballots":
         defaults = {
             "is_anonymous": bool(voter_anon_default.get(selected_voter_id, False)),
             "link_to_ballot": "",
-            "added_date": date.today(),
+            "added_date": today_et(),
             "is_post_announcement": None,
             "is_verified": True,
             "ballot_number": int(next_ballot_number),
@@ -435,7 +443,7 @@ if page == "Manage Ballots":
         post_default = defaults["is_post_announcement"]
     else:
         # New ballot: post if today is on or after the announcement date
-        post_default = bool(announcement_date and date.today() >= announcement_date)
+        post_default = bool(announcement_date and today_et() >= announcement_date)
     if not announcement_date:
         st.caption(f"No announcement date set for {selected_year} (Manage BBWAA Ballots), so Post-Announcement defaults to off.")
 
@@ -914,7 +922,7 @@ elif page == "Manage BBWAA Ballots":
     if picked_year == NEW:
         target_year = int(st.number_input(
             "Year for the new ballot",
-            value=(existing_years[0] + 1) if existing_years else datetime.now().year,
+            value=(existing_years[0] + 1) if existing_years else datetime.now(EASTERN).year,
             min_value=1936, max_value=2100, step=1, format="%d", key="bbwaa_new_year",
         ))
     else:
