@@ -528,7 +528,7 @@ if page == "Manage Ballots":
                 )
             with c2:
                 added_date = st.date_input(
-                    "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}", min_value=date(1900, 1, 1), max_value=date(2200, 12, 31)
+                    "Date Added", value=defaults["added_date"], format="MM/DD/YYYY", key=f"added_{key_prefix}", min_value=date(1900, 1, 1), max_value=date(2200, 12, 31),
                 )
                 is_post_announcement = st.checkbox(
                     "Post-Announcement?", value=post_default, key=f"post_{key_prefix}"
@@ -1003,7 +1003,7 @@ elif page == "Manage BBWAA Ballots":
             "BBWAA ballots link", value=cur_link or "", key=f"link_{kp}",
         )
         announce_in = st.date_input(
-            "Announcement date", value=cur_announce, format="MM/DD/YYYY", key=f"announce_{kp}", min_value=date(1900, 1, 1), max_value=date(2200, 12, 31)
+            "Announcement date", value=cur_announce, format="MM/DD/YYYY", key=f"announce_{kp}", min_value=date(1900, 1, 1), max_value=date(2200, 12, 31),
         )
         bbwaa_submit = st.form_submit_button("Update Ballot" if year_exists else "Submit")
 
