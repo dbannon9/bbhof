@@ -7,7 +7,7 @@ import urllib.request
 from zoneinfo import ZoneInfo
 import streamlit as st
 import pandas as pd
-from datetime import datetime
+from datetime import datetime, date
 from sqlalchemy import text
 
 st.set_page_config(page_title="Baseball Hall of Fame Tracker", layout="centered")
