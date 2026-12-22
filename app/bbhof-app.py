@@ -1227,13 +1227,13 @@ elif page == "Input Final Counts":
         )
         with neon.session as session:
             for _ in range(max(blank_diff, 0)):
-                # Anonymous, verified, post-announcement ballot with no voter, plus an
+                # Anonymous, unverified, post-announcement ballot with no voter, plus an
                 # unselected vote row for every player on that year's ballot
                 new_id = session.execute(
                     text("""
                         INSERT INTO ballots (year, voter_id, is_anonymous, is_verified,
                                              is_post_announcement, added_date)
-                        VALUES (:year, NULL, true, true, true, :added_date)
+                        VALUES (:year, NULL, true, false, true, :added_date)
                         RETURNING ballot_id
                     """),
                     {"year": final_year, "added_date": blank_date},
